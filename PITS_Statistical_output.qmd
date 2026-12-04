@@ -259,6 +259,84 @@ PITS_deduplicated <- PITS_deduplicated %>%
   )
 ```
 
+count incidents by year
+```{r}
+yearly_PITS <- PITS_deduplicated %>%
+  mutate(year = year(Date2)) %>%
+  # filter(date >= mypc_start) %>% # took out , date <= mypc_end
+  group_by(year) %>%
+summarise(
+    total_incidents   = n_distinct(`Incident ID`),   # 2995
+    total_suspensions = sum(susp_binary, na.rm = TRUE),
+    suspension_rate   = mean(susp_binary, na.rm = TRUE),
+    .groups = "drop"
+  ) 
+
+yearly_PITS
+```
+
+```{r}
+library(gt)
+
+yearly_PITS <- PITS_deduplicated %>%
+  mutate(year = year(Date2)) %>%
+  filter(!is.na(year)) %>%
+  group_by(year) %>%
+  summarise(
+    total_incidents   = n_distinct(`Incident ID`),
+    total_suspensions = sum(susp_binary, na.rm = TRUE),
+    suspension_rate   = mean(susp_binary, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(year = as.character(year)) %>%          # character so it isn't formatted as 2,023
+  bind_rows(
+    summarise(., year = "Total",
+              total_incidents   = sum(total_incidents),
+              total_suspensions = sum(total_suspensions),
+              suspension_rate   = sum(total_suspensions) / sum(total_incidents))
+  )
+
+yearly_PITS_gt <- yearly_PITS %>%
+  gt() %>%
+  tab_header(
+    title    = "Incidents and Suspensions by Year",
+    subtitle = "Public library incidents, 2023–2025"
+  ) %>%
+  cols_label(
+    year              = "Year",
+    total_incidents   = "Number of Incidents",
+    total_suspensions = "Number Suspended",
+    suspension_rate   = "Suspension Rate"
+  ) %>%
+  fmt_number(
+    columns  = c(total_incidents, total_suspensions),
+    decimals = 0,
+    use_seps = TRUE
+  ) %>%
+  fmt_percent(
+    columns  = suspension_rate,
+    decimals = 1
+  ) %>%
+  cols_align("left", columns = year) %>%
+  cols_align("right", columns = -year) %>%
+  cols_width(
+    year ~ px(100),
+    everything() ~ px(140)
+  ) %>%
+  tab_style(
+    style     = list(cell_text(weight = "bold"),
+                     cell_borders(sides = "top", color = "grey40", weight = px(1.5))),
+    locations = cells_body(rows = year == "Total")
+  ) %>%
+  tab_source_note(
+    "Note: Suspension rate is the proportion of distinct incidents in each year that resulted in a suspension. Data cover 1-1-2023 to 12-23-2025. 2025 is a partial year."
+  ) %>%
+  style_gt()
+
+yearly_PITS_gt
+save_gt(yearly_PITS_gt, "Yearly_PITS")
+```
+
 
 ## MyPC data
 
@@ -456,7 +534,7 @@ suspension_by_loc_gt <- suspension_summary_by_loc %>%
   gt() %>%
   tab_header(
     title    = "Suspension Rates by Library Location",
-    subtitle = "Public library incidents, 2023–2025"
+    subtitle = "Public library incidents, 1-1-2023–12-23-2025"
   ) %>%
   cols_label(
     Location_masked   = "Library location",
@@ -485,6 +563,7 @@ suspension_by_loc_gt <- suspension_summary_by_loc %>%
   style_gt()
 
 suspension_by_loc_gt
+save_gt(suspension_by_loc_gt, "suspension_by_loc")
 ```
 
 ### One-sample proportion test: is the suspension rate \> 50%?
@@ -561,6 +640,7 @@ categories_gt <- categories_table %>%
 categories_gt
 save_gt(categories_gt, "categories_table")
 ```
+
 
 ## SECTION 2: Predictors — Cramér's V, pseudo-R², Kruskal-Wallis, Dunn
 ## 3.4 Temporal and branch-level variation in suspension outcomes
@@ -927,6 +1007,82 @@ infraction_gt <- infraction_susp_df %>%
 infraction_gt
 save_gt(infraction_gt, "infraction_table")
 ```
+
+odds ratio
+```{r}
+library(tidyverse)
+library(broom)
+library(gt)
+
+# 1. Choose the reference category (Minor Infractions = baseline)
+or_df <- PITS_deduplicated %>%
+  filter(!is.na(parsed_categories1), !is.na(susp_binary)) %>%
+  mutate(infraction = relevel(factor(parsed_categories1), ref = "Minor Infractions"))
+
+# 2. Logistic regression -> odds ratios with 95% profile-likelihood CIs
+infraction_model <- glm(susp_binary ~ infraction, data = or_df, family = binomial)
+
+or_results <- tidy(infraction_model, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(infraction = str_remove(term, "^infraction")) %>%
+  select(infraction, estimate, conf.low, conf.high, p.value)
+
+# 3. Counts per category, joined to the ORs (reference row has no OR)
+or_table <- or_df %>%
+  group_by(infraction) %>%
+  summarise(
+    n_incidents = n(),
+    n_suspended = sum(susp_binary),
+    rate        = mean(susp_binary),
+    .groups = "drop"
+  ) %>%
+  left_join(or_results, by = "infraction") %>%
+  arrange(!is.na(estimate), desc(estimate)) %>%      # reference row first, then largest OR
+  mutate(
+    or_text = if_else(is.na(estimate), "1.00 (ref.)", sprintf("%.2f", estimate)),
+    ci_text = if_else(is.na(conf.low), "—", sprintf("%.2f–%.2f", conf.low, conf.high)),
+    p_text  = case_when(is.na(p.value) ~ "—",
+                        p.value < .001 ~ "< .001",
+                        TRUE           ~ sprintf("%.3f", p.value))
+  ) %>%
+  select(infraction, n_incidents, n_suspended, rate, or_text, ci_text, p_text)
+
+# 4. gt table
+infraction_or_gt <- or_table %>%
+  gt() %>%
+  tab_header(
+    title    = "Odds of Suspension by Infraction Category",
+    subtitle = "Public library incidents, 1-1-2023–12-23-2025"
+  ) %>%
+  cols_label(
+    infraction  = "Infraction category",
+    n_incidents = "Number of Incidents",
+    n_suspended = "Number Suspended",
+    rate        = "Suspension Rate",
+    or_text     = "Odds Ratio",
+    ci_text     = "95% CI",
+    p_text      = "p"
+  ) %>%
+  fmt_number(columns = c(n_incidents, n_suspended), decimals = 0, use_seps = TRUE) %>%
+  fmt_percent(columns = rate, decimals = 1) %>%
+  cols_align("left",  columns = infraction) %>%
+  cols_align("right", columns = -infraction) %>%
+  cols_width(
+    infraction ~ px(280),
+    everything() ~ px(120)
+  ) %>%
+  tab_source_note(
+    "Note: Odds ratios are from a logistic regression with infraction category as the only predictor; Minor Infractions is the reference category. CIs are profile-likelihood intervals."
+  ) %>%
+  style_gt()
+
+infraction_or_gt
+
+library(webshot2)
+save_gt(infraction_or_gt,
+       "infraction_oddsratio.png")
+```
+
 
 AIC model
 full model
