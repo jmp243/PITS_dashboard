@@ -928,6 +928,86 @@ infraction_gt
 save_gt(infraction_gt, "infraction_table")
 ```
 
+AIC model
+full model
+```{r}
+library(dplyr)
+library(tidyr)
+library(broom)
+
+# Use the same complete cases for every model
+# to limit hours open from 10am to 8pm
+# Monday through Friday
+model_data <- combined_df_exc %>%
+  dplyr::select(
+    susp_binary,
+    Location_masked,
+    PITS_weekday,
+    hour_label,
+    month_name,
+    parsed_categories1
+  ) %>%
+  dplyr::mutate(hour_label = as.factor(hour_label)) |> 
+  tidyr::drop_na() %>%
+  droplevels()
+
+# Full model
+full_model <- glm(
+  susp_binary ~ Location_masked +
+    PITS_weekday +
+    hour_label +
+    month_name +
+    parsed_categories1,
+  data = model_data,
+  family = binomial()
+)
+
+summary(full_model)
+```
+
+```{r}
+drop1(full_model, test = "LRT")
+
+```
+
+
+```{r}
+d1 <- drop1(full_model, test = "LRT") %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("term")
+
+aic_full <- d1$AIC[d1$term == "<none>"]
+
+lrt_tbl <- d1 %>%
+  filter(term != "<none>") %>%
+  transmute(
+    Predictor = recode(term,
+      parsed_categories1 = "Infraction category",
+      Location_masked    = "Branch",
+      hour_label         = "Hour of day",
+      month_name         = "Month",
+      PITS_weekday       = "Day of week"),
+    df   = Df,
+    chi2 = LRT,
+    p    = `Pr(>Chi)`,
+    dAIC = AIC - aic_full
+  ) %>%
+  arrange(desc(chi2))
+
+lrt_gt <- lrt_tbl %>%
+  gt() %>%
+  tab_header(title = "Contribution of Each Predictor to Suspension") %>%
+  cols_label(chi2 = "\u03c7\u00b2", p = md("*p*"), dAIC = "\u0394AIC") %>%
+  fmt_number(columns = c(chi2), decimals = 2) %>%
+  fmt_number(columns = dAIC, decimals = 1, force_sign = TRUE) %>%
+  fmt(columns = p, fns = fmt_p) %>%
+  tab_style(cell_text(weight = "bold"), cells_body(rows = p < .05)) %>%
+  tab_source_note("Note: Likelihood-ratio tests from a logistic regression containing all five predictors. N = 2683; The sample in this model included observations from Monday through Saturday from 10am to 7pm. \u0394AIC = AIC without the predictor minus AIC of the full model.") %>%
+  style_gt()
+
+lrt_gt
+save_gt(lrt_gt, "predictor_lrt_table")
+```
 
 
 ```{r}
@@ -947,6 +1027,7 @@ dow_hour_table <- PITS_deduplicated %>%
   )
 
 ```
+
 
 ```{r}
 dow_hour_table <- dow_hour_table %>%
@@ -990,11 +1071,147 @@ heat_map_dow <- dow_hour_table %>%
 
 heat_map_dow
 ```
+```{r}
+library(tidyverse)
+library(ggrepel)
 
+size_labels <- c("Under 100", "100-299", "300-499", "500+")
+size_pts    <- c(3, 5.5, 8, 10)                       # legend key sizes
+
+dow_plot <- dow_combined_window %>%
+  filter(PITS_weekday != "Sunday") %>%
+  mutate(incident_group = cut(n_incidents, breaks = c(0, 99, 299, 499, Inf),
+                              labels = size_labels))
+
+# Legend key sizes for only the groups that actually appear
+key_sizes <- size_pts[size_labels %in% as.character(unique(dow_plot$incident_group))]
+
+ggplot(dow_plot, aes(x = n_sessions, y = suspension_rate)) +
+  geom_smooth(method = "lm", se = TRUE, colour = "coral", linewidth = 0.8) +
+  geom_point(aes(size = n_incidents, colour = incident_group), alpha = 0.9) +
+  geom_text_repel(aes(label = PITS_weekday), size = 3.5, nudge_y = -0.005,
+                  box.padding = 0.4, point.padding = 0.2, min.segment.length = Inf) +
+  scale_colour_manual(values = c("Under 100" = "grey70", "100-299" = "#8DB6D9",
+                                 "300-499" = "steelblue", "500+" = "#1F4E79"),
+                      name = "Incidents") +
+  scale_size_area(max_size = 10, guide = "none") +
+  guides(colour = guide_legend(override.aes = list(size = key_sizes))) +
+  scale_x_continuous(labels = scales::label_comma()) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Suspension Rate vs. Computer Session Volume by Weekday (Sunday excluded)",
+       subtitle = "If volume drove suspension rates, points would trend upward",
+       x = "Number of Computer Sessions", y = "Suspension Rate") +
+  theme_minimal()
+```
+```{r}
+location_combined <- PITS_deduplicated %>%
+  filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end) %>% 
+  filter(!is.na(Location_masked)) %>%
+  mutate(Location_display = str_replace(Location_masked, "_", " ")) %>%
+  group_by(Location_masked, Location_display) %>%
+  summarise(
+    n_incidents     = n(),
+    n_suspensions   = sum(susp_binary == 1, na.rm = TRUE),
+    suspension_rate = n_suspensions / n_incidents,
+    .groups = "drop"
+  ) %>%
+  left_join(resid_rank, by = "Location_masked") %>%
+  left_join(mypc_location_window, by = "Location_masked")
+# 
+# plot_df <- location_combined %>%
+#   mutate(top10 = Location_masked %in% top_incident_branches)
+
+# Top 10 branches by number of incidents
+top_incident_branches <- location_combined %>%
+  slice_max(n_incidents, n = 10, with_ties = FALSE) %>%
+  pull(Location_masked)
+
+plot_df <- location_combined %>%
+  mutate(label_top10 = if_else(Location_masked %in% top_incident_branches,
+                               Location_display, "")) |> 
+  mutate(
+    top10 = n_incidents >= sort(n_incidents, decreasing = TRUE)[10],
+    incident_group = cut(n_incidents, breaks = c(0, 99, 299, Inf),
+                         labels = c("Under 100", "100-299", "300+"))
+  )
+
+scatter_plot2 <- ggplot(plot_df, aes(n_sessions, suspension_rate)) +
+  geom_smooth(method = "lm", colour = "coral", linewidth = 0.8) +
+  geom_point(aes(size = n_incidents, colour = incident_group), alpha = 0.9) +
+  # geom_text_repel(data = filter(plot_df2, top10), aes(label = Location_display),
+  #                 force_pull = 0.5,       # keeps labels reasonably close
+  #                 size = 3.5, nudge_y = -0.02, box.padding = 0.8,
+  #                 point.padding = 0.3, min.segment.length = Inf) +
+
+  geom_text_repel(
+  data = filter(plot_df, top10),
+  aes(label = Location_display),
+  size = 3.5,
+  box.padding = 0.8,      # more space around labels
+  point.padding = 0.6,    # more space around bubbles
+  force = 3,              # stronger repulsion
+  force_pull = 0.5,       # keeps labels reasonably close
+  max.overlaps = Inf,
+  # min.segment.length = 0, # allow connector lines
+  segment.color = "grey60",
+  segment.alpha = 0.7
+) +
+  scale_colour_manual(
+    name = "Incidents",
+    values = c("Under 100" = "grey70", "100-299" = "#8DB6D9", "300+" = "#1F4E79")
+  ) +
+  scale_size_area(max_size = 10, guide = "none") +
+  guides(colour = guide_legend(override.aes = list(size = c(3, 6, 9)))) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Suspension Rate vs. Computer Session Volume",
+       subtitle = "All branches from 10-16-2023 to 12-23-2025; 10 with the most incidents are labeled",
+       x = "Number of Computer Sessions", y = "Suspension Rate") +
+  theme_minimal()
+
+scatter_plot2
+ggsave(file.path(visual_dir, "sessions_vs_suspension.png"),
+       scatter_plot2, width = 11, height = 6, dpi = 300, bg = "white")
+
+```
+
+### Location
+
+Chi-square is significant for location.
+
+```{r}
+location_susp_table <- table(
+  location  = PITS_deduplicated$Location_masked,
+  suspended = PITS_deduplicated$susp_binary
+)
+print(location_susp_table)
+
+# Is suspension likelihood associated with location?
+chi_location <- suppressWarnings(chisq.test(location_susp_table))
+print(chi_location)
+
+# Logistic regression: location as predictor of suspension
+logit_location <- glm(susp_binary ~ Location_masked,
+                      data = PITS_deduplicated, family = binomial)
+summary(logit_location)
+tidy(logit_location, exponentiate = TRUE, conf.int = TRUE)
+
+# Branch-level rates, standardized residuals, and share of the chi-square statistic
+branch_resid <- tibble(
+  location  = rownames(location_susp_table),
+  n         = rowSums(location_susp_table),
+  suspended = location_susp_table[, "1"],
+  rate      = round(100 * suspended / n, 1),
+  std_resid = round(chi_location$stdres[, "1"], 2),
+  pct_chisq = round(100 * rowSums((location_susp_table - chi_location$expected)^2 / chi_location$expected) /
+                      sum((location_susp_table - chi_location$expected)^2 / chi_location$expected), 1)
+) %>% arrange(desc(pct_chisq))
+
+branch_resid
+branch_resid %>% arrange(desc(std_resid))   # which branches suspend more/less than expected?
+```
 
 ## 3.5 Suspension Duration
 ## Pre-compute suspension ratio data (suspensions per incident + avg length)
-
 ```{r}
 # One row per unique suspended incident — prevents duration double-counting
 PITS_susp_deduped <- PITS_public %>%
