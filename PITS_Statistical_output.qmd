@@ -131,15 +131,20 @@ style_gt <- function(tbl) {
       data_row.padding          = px(4)
     )
 }
-save_gt <- function(tbl, name, dir = visual_dir) {
-  dir.create(dir, showWarnings = FALSE, recursive = TRUE)
-  gtsave(tbl, file.path(dir, paste0(name, ".docx")))   # Word
-  gtsave(tbl, file.path(dir, paste0(name, ".png")))
-}
-# save_gt <- function(tbl, name) {
-#   gtsave(tbl, paste0(name, ".docx"))   # Word
-#   gtsave(tbl, paste0(name, ".png"))
+# save_gt <- function(tbl, name, dir = visual_dir) {
+#   dir.create(dir, showWarnings = FALSE, recursive = TRUE)
+#   gtsave(tbl, file.path(dir, paste0(name, ".docx")))   # Word
+#   gtsave(tbl, file.path(dir, paste0(name, ".png")))
 # }
+save_gt <- function(tbl, name, dir = visual_dir, formats = c("docx", "png"), ...) {
+  dir.create(dir, showWarnings = FALSE, recursive = TRUE)
+  name <- sub("\\.(docx|png|html|pdf)$", "", name)     # accepts "x" or "x.png"
+
+  for (fmt in formats) {
+    f <- file.path(dir, paste0(name, ".", fmt))
+    if (fmt == "png") gtsave(tbl, f, ...) else gtsave(tbl, f)   # extra options go to the PNG only
+  }
+}
 
 # Dunn's post hoc test (tie-corrected, two-sided, Bonferroni), returns a data frame
 dunn_bonferroni <- function(x, g) {
@@ -183,6 +188,7 @@ PITS_public <- PITS_public %>%
   ))
 ```
 
+
 ### another cleaning step
 ```{r}
 PITS_public <- PITS_public %>%
@@ -220,7 +226,7 @@ PITS_public <- PITS_public %>%
 severity_hierarchy <- c(
   "Dangerous, Threatening, or Illegal Conduct",
   "Disruptive Personal Behavior",
-  "Damage to library materials and property",
+  "Damage to Library Materials and Property",
   "Incident Impact Level - Staff Traumatic Stress",
   "Other",
   "Unattended Children",
@@ -756,6 +762,7 @@ Variance inflation factors were low for all predictors (adjusted VIF ≤ 1.20), 
 ```{r}
 #| warning: false
 #| message: false
+library(ggrepel)
 
 dow_summary_window <- PITS_deduplicated %>%
   filter(PITS_weekday != "Sunday") %>%
@@ -768,6 +775,18 @@ dow_summary_window <- PITS_deduplicated %>%
     suspension_rate = mean(susp_binary, na.rm = TRUE),
     .groups = "drop"
   )
+
+mypc_dow_window <- MyPC_public %>%
+  filter(booking_date >= mypc_start, booking_date <= mypc_end) %>%
+  distinct(new_login_id, .keep_all = TRUE) %>%
+  filter(!is.na(MyPC_weekday)) |> 
+  group_by(MyPC_weekday) %>%
+  summarise(
+    n_sessions     = n(),
+    n_unique_users = n_distinct(new_login_id),
+    .groups = "drop"
+  )
+
 # keep sundays 
 dow_combined_window <- dow_summary_window %>%
   left_join(mypc_dow_window, by = c("PITS_weekday" = "MyPC_weekday")) %>%
@@ -809,8 +828,14 @@ scatter_dow
 ggsave(file.path(visual_dir, "sessions_vs_suspension_weekday.png"),
        scatter_dow, width = 11, height = 6, dpi = 300, bg = "white")
 ```
+```{r}
+dow_plot_inc <- dow_combined_window %>%
+  mutate(susp_group = factor(ntile(n_suspensions, 3),
+                             labels = c("Fewest", "Middle", "Most")))
+```
 
 
+using df dow_plot_inc
 ```{r}
 fit <- lm(n_incidents ~ n_sessions, data = dow_plot_inc)
 summary(fit)      # slope SE, p-value, R², adjusted R²
@@ -819,8 +844,8 @@ cor.test(dow_plot_inc$n_sessions, dow_plot_inc$n_incidents, method = "spearman")
 ```
 
 ```{r}
-# Hours to exclude: 21:00–23:00 and 00:00–09:00 
-# filter out overnight and early-morning data from 9:00 PM through 9:59 AM 
+# excluding 8 PM through 11 PM (20:00–23:00) and Midnight through 9 AM (00:00–09:00)
+# including 10am to 7pm 
 
 excluded_hours <- sprintf("%02d:00:00", c(20:23, 0:9))
 
@@ -1008,7 +1033,7 @@ infraction_gt
 save_gt(infraction_gt, "infraction_table")
 ```
 
-odds ratio
+### odds ratio
 ```{r}
 library(tidyverse)
 library(broom)
@@ -1072,19 +1097,25 @@ infraction_or_gt <- or_table %>%
     everything() ~ px(120)
   ) %>%
   tab_source_note(
-    "Note: Odds ratios are from a logistic regression with infraction category as the only predictor; Minor Infractions is the reference category. CIs are profile-likelihood intervals."
+    "Note: Odds ratios are from a logistic regression with infraction category as the only predictor. Minor Infractions are the reference category. CIs are profile-likelihood intervals."
   ) %>%
   style_gt()
 
 infraction_or_gt
 
 library(webshot2)
-save_gt(infraction_or_gt,
-       "infraction_oddsratio.png")
+# ggsave(file.path(visual_dir, "sessions_vs_suspension.png"),
+#        scatter_plot2, width = 11, height = 6, dpi = 300, bg = "white")
+save_gt(infraction_or_gt, "infraction_oddsratio",
+        formats = "png",
+        vwidth = 1200, vheight = 4000,   # taller viewport so the table isn't cut off
+        zoom = 2, expand = 10)
+# ggsave("visual_output/infraction_oddsratio.png",as_gtable(infraction_or_gt), 
+#        width = 14, height = 6, dpi = 300, bg = "white")
 ```
 
 
-AIC model
+### AIC model
 full model
 ```{r}
 library(dplyr)
@@ -1092,7 +1123,7 @@ library(tidyr)
 library(broom)
 
 # Use the same complete cases for every model
-# to limit hours open from 10am to 8pm
+# to limit hours open from 10am to 7pm
 # Monday through Friday
 model_data <- combined_df_exc %>%
   dplyr::select(
@@ -1227,6 +1258,7 @@ heat_map_dow <- dow_hour_table %>%
 
 heat_map_dow
 ```
+
 ```{r}
 library(tidyverse)
 library(ggrepel)
@@ -1259,6 +1291,43 @@ ggplot(dow_plot, aes(x = n_sessions, y = suspension_rate)) +
        x = "Number of Computer Sessions", y = "Suspension Rate") +
   theme_minimal()
 ```
+define resid_rank
+```{r}
+# Rank branches by contribution to the chi-square
+loc_tab <- table(PITS_deduplicated$Location_masked, PITS_deduplicated$susp_binary)
+ct <- suppressWarnings(chisq.test(loc_tab))
+
+resid_rank <- tibble(
+  Location_masked = rownames(loc_tab),
+  std_resid       = ct$stdres[, "1"],
+  chisq_contrib   = rowSums((loc_tab - ct$expected)^2 / ct$expected)
+) %>%
+  arrange(desc(chisq_contrib))
+
+top_branches <- head(resid_rank$Location_masked, 10)
+
+# Your summary, with the residuals joined on
+location_combined <- PITS_deduplicated %>%
+  # filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end) %>% # this is not needed
+  filter(!is.na(Location_masked)) %>%
+  mutate(Location_display = str_replace(Location_masked, "_", " ")) %>%
+  group_by(Location_masked, Location_display) %>%
+  summarise(
+    n_incidents     = n(),
+    n_suspensions   = sum(susp_binary == 1, na.rm = TRUE),
+    suspension_rate = n_suspensions / n_incidents,
+    .groups = "drop"
+  ) %>%
+  left_join(resid_rank, by = "Location_masked") %>%
+  left_join(mypc_location_window, by = "Location_masked")
+
+# Top 10 by residuals instead of by number of incidents
+location_top10 <- location_combined %>%
+  filter(Location_masked %in% top_branches) %>%
+  arrange(desc(chisq_contrib))
+```
+
+
 ```{r}
 location_combined <- PITS_deduplicated %>%
   filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end) %>% 
