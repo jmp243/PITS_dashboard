@@ -529,7 +529,10 @@ comparison_windows_1223 <- ratio_data %>%
 comparison_windows_1223
 ```
 
-establish suspension_summary_by_loc \## SECTION 1: Baseline — suspensions as the dominant outcome \## 3.2 Prevalence of incidence relative to computer usage \### Descriptive: suspension rate overall and by location
+establish suspension_summary_by_loc \
+## SECTION 1: Baseline — suspensions as the dominant outcome \
+## 3.2 Prevalence of incidence relative to computer usage \
+### Descriptive: suspension rate overall and by location
 
 ```{r}
 suspension_summary <- PITS_public %>%
@@ -635,6 +638,24 @@ categories_table <- cat_counts %>%
   arrange(desc(unique_incidents))
 
 print(categories_table)
+```
+
+```{r}
+target <- "Incident Impact Level - Staff Traumatic Stress"
+# target <- "Other"
+only_staff_stress <- PITS_public %>%
+  group_by(`Incident ID`) %>%
+  filter(all(parsed_categories == target)) %>%
+  ungroup()
+
+n_distinct(only_staff_stress$`Incident ID`) 
+```
+
+
+```{r}
+only_staff_stress %>%
+  distinct(`Incident ID`, .keep_all = TRUE) %>%
+  summarise(n = n(), suspended = sum(susp_binary), rate = mean(susp_binary))
 ```
 
 publishable table
@@ -802,7 +823,7 @@ mypc_dow_window <- MyPC_public %>%
     .groups = "drop"
   )
 
-# keep sundays 
+
 dow_combined_window <- dow_summary_window %>%
   left_join(mypc_dow_window, by = c("PITS_weekday" = "MyPC_weekday")) %>%
   mutate(
@@ -860,7 +881,7 @@ cor.test(dow_plot_inc$n_sessions, dow_plot_inc$n_incidents, method = "spearman")
 ```
 
 ```{r}
-# All hours of the day are kept; only Sundays are dropped.
+# All hours of the day are kept.
 combined_df <- PITS_deduplicated %>%
   filter(PITS_weekday != "Sunday") %>%
   filter(!is.na(susp_binary), !is.na(Location_masked),
@@ -895,9 +916,28 @@ summary(mixed_inf)$coefficients["hour_num", ]
 ```
 
 ```{r}
+# Odds ratio
+exp(fixef(mixed_adequate)["hour_num"])
+
+# 95% confidence interval
+exp(confint(mixed_adequate, parm = "hour_num",
+            method = "Wald"))
+```
+
+
+```{r}
 mixed_no17 <- update(mixed_model, data = combined_df %>% filter(hour_num != 17))
 summary(mixed_no17)$coefficients["hour_num", ]
 ```
+```{r}
+# Odds ratio
+exp(fixef(mixed_inf)["hour_num"])
+
+# 95% confidence interval
+exp(confint(mixed_inf, parm = "hour_num",
+            method = "Wald"))
+```
+
 
 ```{r}
 # Is a straight line a reasonable description of hour across all 24 hours?
@@ -1236,6 +1276,7 @@ dow_hour_table <- PITS_deduplicated %>%
 
 ```{r}
 dow_hour_table <- dow_hour_table %>%
+  filter(PITS_weekday != "Sunday") %>%
   arrange(hour_label) %>%
   mutate(hour_display = factor(hour_display, levels = unique(hour_display)))
 
@@ -1243,7 +1284,7 @@ ggplot(dow_hour_table,
        aes(x = hour_display, y = PITS_weekday, fill = n_incidents)) +
   geom_tile(colour = "white") +
   scale_fill_gradient(low = "white", high = "steelblue", name = "Incidents") +
-  labs(title = "Incident Count Heatmap: Day of Week × Hour of Day",
+  labs(title = "Incident Count Heatmap: Day of Week × Hour of Day (Sunday Excluded)",
        x = "Hour", y = NULL) +
   theme_minimal() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
@@ -1389,6 +1430,7 @@ location_top10 <- location_combined %>%
 
 ```{r}
 location_combined <- PITS_deduplicated %>%
+  # filter(PITS_weekday != "Sunday") %>%
   filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end) %>% 
   filter(!is.na(Location_masked)) %>%
   mutate(Location_display = str_replace(Location_masked, "_", " ")) %>%
@@ -1745,6 +1787,16 @@ mcnemar_table <- table(
 print(mcnemar_table)
 print(mcnemar.test(mcnemar_table))
 ```
+```{r}
+chisq.test(mcnemar_table)
+```
+
+
+```{r}
+guard_unadj <- glm(susp_binary ~ guard_called, data = mcnemar_df, family = binomial)
+exp(cbind(OR = coef(guard_unadj), confint(guard_unadj)))["guard_called", ]
+```
+
 
 ```{r}
 guard_model <- glm(susp_binary ~ guard_called + parsed_categories1,
@@ -1757,3 +1809,14 @@ guard_model <- glm(susp_binary ~ guard_called + parsed_categories1,
 summary(guard_model)
 exp(cbind(OR = coef(guard_model), confint(guard_model)))["guard_called", ]
 ```
+
+```{r}
+guard_df <- mcnemar_df %>%
+  inner_join(PITS_deduplicated %>% dplyr::select(`Incident ID`, parsed_categories1),
+             by = "Incident ID")
+
+guard_model2 <- glm(susp_binary ~ guard_called + parsed_categories1 + Location_masked,
+                    data = guard_df, family = binomial)
+exp(cbind(OR = coef(guard_model2), confint(guard_model2)))["guard_called", ]
+```
+
