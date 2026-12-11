@@ -1693,6 +1693,83 @@ dunn_gt
 save_gt(dunn_gt, "Dunn_posthoc_test")
 ```
 
+
+```{r}
+PITS_susp_counts <- PITS_susp_deduped %>%
+  group_by(Location_masked, date = as.Date(Date2)) %>%
+  summarise(
+    suspension_count   = n(),
+    avg_susp_length    = mean(Suspension_length),
+    median_susp_length = median(Suspension_length),
+    q1_susp_length     = quantile(Suspension_length, 0.25, names = FALSE),
+    q3_susp_length     = quantile(Suspension_length, 0.75, names = FALSE),
+    iqr_susp_length    = IQR(Suspension_length),
+    .groups = "drop"
+  )
+
+susp_ratio_data <- PITS_incident_counts %>%
+  left_join(PITS_susp_counts, by = c("Location_masked", "date")) %>%
+  mutate(
+    suspension_count   = replace_na(suspension_count,   0),
+    avg_susp_length    = replace_na(avg_susp_length,    0),
+    median_susp_length = replace_na(median_susp_length, 0),
+    susp_ratio         = ifelse(incident_count > 0, suspension_count / incident_count, 0)
+  )
+```
+
+
+```{r}
+length_by_infraction <- susp_length_df %>%
+  group_by(parsed_categories1) %>%
+  summarise(
+    n           = n(),
+    median_days = median(Suspension_length),
+    q1_days     = quantile(Suspension_length, 0.25, names = FALSE),
+    q3_days     = quantile(Suspension_length, 0.75, names = FALSE),
+    mean_days   = mean(Suspension_length),
+    sd_days     = sd(Suspension_length),
+    min_days    = min(Suspension_length),
+    max_days    = max(Suspension_length),
+    .groups = "drop"
+  ) %>%
+  mutate(median_iqr = sprintf("%.0f (%.0f\u2013%.0f)", median_days, q1_days, q3_days)) %>%
+  arrange(desc(n))
+
+length_by_infraction
+```
+
+```{r}
+suspensions_iqr_gt <- length_by_infraction %>%
+  dplyr::select(parsed_categories1, n, median_iqr, mean_days,
+                sd_days, min_days, max_days) %>%
+  arrange(desc(n)) %>%
+  gt() %>%
+  tab_header(
+    title    = "Infraction Categories and Suspension Lengths",
+    subtitle = "Public library incidents, 2023–2025"
+  ) %>%
+  cols_label(
+    parsed_categories1 = "Infraction Category",
+    n                  = "Number of Suspensions",
+    median_iqr        = "Median with Q1-Q3 Ranges (days)",
+    mean_days          = "Mean (days)",
+    sd_days            = "Standard Dev. (days)",
+    min_days           = "Min (days)",
+    max_days           = "Max (days)"
+  ) %>%
+  fmt_number(columns = c(n, min_days, max_days), decimals = 0, use_seps = TRUE) %>%
+  fmt_number(columns = c(median_iqr, mean_days, sd_days), decimals = 1) %>%
+  sub_missing(columns = sd_days, missing_text = "—") %>%
+  cols_align("left",  columns = parsed_categories1) %>%
+  cols_align("right", columns = -parsed_categories1) %>%
+  cols_width(parsed_categories1 ~ px(320), everything() ~ px(110)) %>%
+  tab_source_note("Note: Categories are sorted by number of suspensions.") %>%
+  style_gt()
+
+suspensions_iqr_gt
+save_gt(suspensions_iqr_gt, "suspensions_iqr_length_table")
+```
+
 ### Suspension length by location
 
 Not so significant once the Dunn p-values are adjusted.
