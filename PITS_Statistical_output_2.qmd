@@ -260,6 +260,139 @@ PITS_deduplicated <- PITS_deduplicated %>%
   )
 ```
 
+### create a sankey
+using chatgpt on 12/15/2026
+```{r}
+library(dplyr)
+library(ggplot2)
+library(tibble)
+
+# Define the category mapping
+category_mapping <- tibble(
+  original = c(
+    "Incident Impact Level - Staff Traumatic Stress",
+    "No Infractions Set",
+    "Medical 911",
+    "Other",
+    "Unattended Children"
+  ),
+  consolidated = "Minor Infractions"
+)
+
+# Categories that remain unchanged
+retained_categories <- tibble(
+  original = c(
+    "Dangerous, Threatening, or Illegal Conduct",
+    "Disruptive Personal Behavior",
+    "Damage to Library Materials and Property"
+  ),
+  consolidated = c(
+    "Dangerous, Threatening, or Illegal Conduct",
+    "Disruptive Personal Behavior",
+    "Damage to Library Materials and Property"
+  )
+)
+
+# Combine all categories
+category_mapping <- bind_rows(
+  category_mapping,
+  retained_categories
+) %>%
+  mutate(
+    original = factor(original, levels = rev(original))
+  )
+
+# Create plot
+ggplot(category_mapping) +
+
+  # Connecting lines
+  geom_segment(
+    aes(
+      x = 1,
+      xend = 2,
+      y = as.numeric(original),
+      yend = ifelse(
+        consolidated == "Minor Infractions",
+        6,
+        as.numeric(original)
+      )
+    ),
+    linewidth = 0.8,
+    color = "gray55"
+  ) +
+
+  # Original category points
+  geom_point(
+    aes(x = 1, y = as.numeric(original)),
+    size = 3.5
+  ) +
+
+  # Consolidated / retained category points
+  geom_point(
+    aes(
+      x = 2,
+      y = ifelse(
+        consolidated == "Minor Infractions",
+        6,
+        as.numeric(original)
+      )
+    ),
+    size = 4
+  ) +
+
+  # Original category labels
+  geom_text(
+    aes(
+      x = 0.95,
+      y = as.numeric(original),
+      label = original
+    ),
+    hjust = 1,
+    size = 3.2
+  ) +
+
+  # Final category labels
+  geom_text(
+    aes(
+      x = 2.1,
+      y = ifelse(
+        consolidated == "Minor Infractions",
+        6,
+        as.numeric(original)
+      ),
+      label = consolidated
+    ),
+    hjust = 0,
+    size = 3.2
+  ) +
+
+  scale_x_continuous(
+    limits = c(-1.5, 4),
+    breaks = NULL
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 9),
+    breaks = NULL
+  ) +
+
+  labs(
+    title = "Infraction Category Consolidation",
+    subtitle = "Five categories were consolidated into Minor Infractions. Top three categories were retained."
+  ) +
+
+  theme_void() +
+
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 10),
+    plot.caption = element_text(size = 9),
+    plot.margin = margin(20, 180, 20, 20)
+  )
+ggsave("visual_output/sankey.png", width = 10, height = 5, dpi = 300)
+```
+
+
 count incidents by year
 
 ```{r}
@@ -639,6 +772,38 @@ categories_table <- cat_counts %>%
 
 print(categories_table)
 ```
+incident counts breakdown
+```{r}
+incident_category_counts <- PITS_public %>%
+  filter(!is.na(parsed_categories)) %>%
+  distinct(`Incident ID`, parsed_categories) %>%
+  group_by(`Incident ID`) %>%
+  summarise(
+    n_categories = n(),
+    categories = paste(sort(parsed_categories), collapse = "; "),
+    .groups = "drop"
+  )
+
+category_multiplicity <- incident_category_counts %>%
+  count(n_categories, name = "n_incidents") %>%
+  mutate(
+    percentage = n_incidents / sum(n_incidents) * 100
+  )
+
+print(category_multiplicity)
+```
+
+```{r}
+incident_category_counts %>%
+  summarise(
+    total_incidents = n(),
+    single_category = sum(n_categories == 1),
+    multiple_categories = sum(n_categories > 1),
+    pct_single = mean(n_categories == 1) * 100,
+    pct_multiple = mean(n_categories > 1) * 100
+  )
+```
+
 
 ```{r}
 target <- "Incident Impact Level - Staff Traumatic Stress"
@@ -662,9 +827,9 @@ publishable table
 
 ```{r}
 categories_gt <- categories_table %>%
-  dplyr::select(parsed_categories, total_category_instances,
+  dplyr::select(parsed_categories, unique_incidents,
                 pct_of_all_categories, suspension_rate) %>%
-  arrange(desc(total_category_instances)) %>%
+  arrange(desc(unique_incidents)) %>%
   gt() %>%
   tab_header(
     title    = "Infraction Categories and Suspension Rates",
@@ -672,11 +837,11 @@ categories_gt <- categories_table %>%
   ) %>%
   cols_label(
     parsed_categories        = "Infraction category",
-    total_category_instances = "Occurrences",
+   unique_incidents = "Occurrences",
     pct_of_all_categories    = "% of All Occurrences",
     suspension_rate          = "% Suspended"
   ) %>%
-  fmt_number(columns = total_category_instances, decimals = 0, use_seps = TRUE) %>%
+  fmt_number(columns = unique_incidents, decimals = 0, use_seps = TRUE) %>%
   fmt_number(columns = c(pct_of_all_categories, suspension_rate), decimals = 1) %>%
   cols_align("left",  columns = parsed_categories) %>%
   cols_align("right", columns = -parsed_categories) %>%
@@ -733,7 +898,7 @@ predictor_labels <- c(
   month_name         = "Month"
 )
 
-plot_df <- metrics_table_nosun %>%
+plot_df <- metrics_table%>%
   mutate(Predictor = fct_reorder(recode(Predictor, !!!predictor_labels),
                                  Pseudo_R2_Nagelkerke)) %>%        # highest at top
   pivot_longer(c(Cramers_V, Pseudo_R2_Nagelkerke),
@@ -948,6 +1113,32 @@ anova(mixed_model, mixed_spline)
 ```
 
 # visual outputs
+```{r}
+library(ggeffects)
+library(ggplot2)
+
+pred_spline <- ggpredict(
+  mixed_spline,
+  terms = "hour_num [0:23]"
+)
+
+ggplot(pred_spline, aes(x = x, y = predicted)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(
+    aes(ymin = conf.low, ymax = conf.high),
+    alpha = 0.2
+  ) +
+  scale_x_continuous(
+    breaks = 0:23
+  ) +
+  labs(
+    title = "Predicted Suspension Probability by Hour",
+    x = "Hour of Day",
+    y = "Predicted Probability of Suspension"
+  ) +
+  theme_minimal()
+```
+
 
 Location based geom_smooth
 
@@ -1176,6 +1367,126 @@ save_gt(infraction_or_gt, "infraction_oddsratio",
 ```
 
 ### AIC model
+spline model
+```{r}
+library(splines)
+library(dplyr)
+library(tidyr)
+# Use the same complete cases for every model
+# All hours of the day; Monday through Saturday (Sundays dropped)
+# model_data <- combined_df %>%
+#   dplyr::select(
+#     susp_binary,
+#     Location_masked,
+#     PITS_weekday,
+#     hour_label,
+#     month_name,
+#     parsed_categories1
+#   ) %>%
+#   dplyr::mutate(hour_label = as.factor(hour_label)) |>
+#   tidyr::drop_na() %>%
+#   droplevels()
+
+# Use the same complete cases for every model
+model_data <- combined_df %>%
+  dplyr::select(
+    susp_binary,
+    Location_masked,
+    PITS_weekday,
+    hour_num,
+    hour_label,
+    month_name,
+    parsed_categories1
+  ) %>%
+  dplyr::mutate(
+    hour_num = as.numeric(hour_num),
+    Location_masked = as.factor(Location_masked),
+    PITS_weekday = as.factor(PITS_weekday),
+    month_name = as.factor(month_name),
+    parsed_categories1 = as.factor(parsed_categories1)
+  ) %>%
+  tidyr::drop_na() %>%
+  droplevels()
+
+# Full model with linear hour
+full_model_linear <- glm(
+  susp_binary ~ Location_masked +
+    PITS_weekday +
+    hour_num +
+    month_name +
+    parsed_categories1,
+  data = model_data,
+  family = binomial()
+)
+
+# Full model with nonlinear hour (natural spline)
+full_model_spline <- glm(
+  susp_binary ~ Location_masked +
+    PITS_weekday +
+    ns(hour_num, df = 4) +
+    month_name +
+    parsed_categories1,
+  data = model_data,
+  family = binomial()
+)
+
+# Model summaries
+summary(full_model_spline)
+
+# Compare linear vs. spline specifications
+anova(
+  full_model_linear,
+  full_model_spline,
+  test = "Chisq"
+)
+
+# Compare AIC and BIC
+AIC(full_model_linear, full_model_spline)
+BIC(full_model_linear, full_model_spline)
+```
+
+
+```{r}
+model_comparison <- data.frame(
+  Model = c("Linear hour", "Spline hour"),
+  AIC = c(
+    AIC(full_model_linear),
+    AIC(full_model_spline)
+  ),
+  BIC = c(
+    BIC(full_model_linear),
+    BIC(full_model_spline)
+  ),
+  Deviance = c(
+    deviance(full_model_linear),
+    deviance(full_model_spline)
+  )
+)
+
+model_comparison
+```
+
+```{r}
+library(broom)
+
+linear_results <- tidy(
+  full_model_linear,
+  exponentiate = TRUE,
+  conf.int = TRUE
+)
+
+spline_results <- tidy(
+  full_model_spline,
+  exponentiate = TRUE,
+  conf.int = TRUE
+)
+
+linear_results %>%
+  filter(grepl("parsed_categories1", term))
+
+spline_results %>%
+  filter(grepl("parsed_categories1", term))
+```
 
 full model
 
@@ -1184,42 +1495,31 @@ library(dplyr)
 library(tidyr)
 library(broom)
 
-# Use the same complete cases for every model
-# All hours of the day; Monday through Saturday (Sundays dropped)
-model_data <- combined_df %>%
-  dplyr::select(
-    susp_binary,
-    Location_masked,
-    PITS_weekday,
-    hour_label,
-    month_name,
-    parsed_categories1
-  ) %>%
-  dplyr::mutate(hour_label = as.factor(hour_label)) |> 
-  tidyr::drop_na() %>%
-  droplevels()
-
 # Full model
-full_model <- glm(
+
+full_model_linear <- glm(
   susp_binary ~ Location_masked +
     PITS_weekday +
-    hour_label +
+    hour_num +
     month_name +
     parsed_categories1,
   data = model_data,
   family = binomial()
 )
+summary(full_model_linear)
+```
+```{r}
+drop1(full_model_linear, test = "LRT")
+```
 
-summary(full_model)
+
+```{r}
+drop1(full_model_spline, test = "LRT")
+
 ```
 
 ```{r}
-drop1(full_model, test = "LRT")
-
-```
-
-```{r}
-d1 <- drop1(full_model, test = "LRT") %>%
+d1 <- drop1(full_model_linear, test = "LRT") %>%
   as.data.frame() %>%
   tibble::rownames_to_column("term")
 
@@ -1230,8 +1530,8 @@ lrt_tbl <- d1 %>%
   transmute(
     Predictor = recode(term,
       parsed_categories1 = "Infraction category",
-      Location_masked    = "Branch",
-      hour_label         = "Hour of day",
+      Location_masked    = "Branch location",
+      hour_num         = "Hour of day",
       month_name         = "Month",
       PITS_weekday       = "Day of week"),
     df   = Df,
@@ -1239,7 +1539,7 @@ lrt_tbl <- d1 %>%
     p    = `Pr(>Chi)`,
     dAIC = AIC - aic_full
   ) %>%
-  arrange(desc(chi2))
+  arrange(p)
 
 lrt_gt <- lrt_tbl %>%
   gt() %>%
@@ -1274,6 +1574,7 @@ dow_hour_table <- PITS_deduplicated %>%
 
 ```
 
+
 ```{r}
 dow_hour_table <- dow_hour_table %>%
   filter(PITS_weekday != "Sunday") %>%
@@ -1295,7 +1596,7 @@ nrow(dow_hour_table)
 levels(dow_hour_table$hour_display)
 class(dow_hour_table$hour_label)
 ```
-
+### heatmap
 ```{r}
 heat_map_dow <- dow_hour_table %>%
   filter(PITS_weekday != "Sunday") %>%
@@ -1315,6 +1616,7 @@ heat_map_dow <- dow_hour_table %>%
 
 heat_map_dow
 ```
+
 
 ```{r}
 library(tidyverse)
@@ -1887,13 +2189,37 @@ summary(guard_model)
 exp(cbind(OR = coef(guard_model), confint(guard_model)))["guard_called", ]
 ```
 
+
+```{r}
+
+
+```
+
+
 ```{r}
 guard_df <- mcnemar_df %>%
   inner_join(PITS_deduplicated %>% dplyr::select(`Incident ID`, parsed_categories1),
              by = "Incident ID")
 
-guard_model2 <- glm(susp_binary ~ guard_called + parsed_categories1 + Location_masked,
+guard_model2 <- glm(susp_binary ~ guard_called + parsed_categories1 + Location_masked + PITS_weekday + as.numeric(hour_label),
                     data = guard_df, family = binomial)
+
+summary(guard_model2)
 exp(cbind(OR = coef(guard_model2), confint(guard_model2)))["guard_called", ]
+```
+
+```{r}
+# Contingency table
+guard_table <- table(guard_df$guard_called,
+                     guard_df$susp_binary)
+
+guard_table
+
+# Chi-square test
+chisq.test(guard_table)
+
+# Effect size: Cramér's V
+library(rcompanion)
+cramerV(guard_table)
 ```
 
