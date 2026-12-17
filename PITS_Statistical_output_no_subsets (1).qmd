@@ -1,0 +1,509 @@
+---
+title: "PITS statistical output: no day exclusions, no category collapsing"
+format: html
+editor: visual
+---
+
+## Design of this script
+
+- **No days are dropped.** All 7 weekdays stay in every model. The only rows removed are incidents with a missing date, and the script counts them.
+- **No infraction categories are collapsed.** All 8 categories stay as their own levels. The only reduction left is the one-row-per-incident rule (most severe infraction wins).
+- **Sparse cells are handled by the estimator, not by dropping data.** Medical 911 has 0 suspensions, so ordinary logistic regression has complete separation. Firth penalized logistic regression is used for odds ratios, and the ordinary LRT table is kept for comparison.
+- **Two windows.** Models use the full period (`analysis_start`). Logins exist only from 10-16-2023, so RQ1 and the login-axis plots use that window. Set `analysis_start <- mypc_start` to restrict everything.
+- **The earlier choices (Sundays out, 4 categories, login window only) appear once, as sensitivity checks** at the end, so you can write "results did not depend on this choice."
+
+## Setup
+
+```{r}
+#| warning: false
+#| message: false
+library(readr)
+library(lubridate)
+library(rstatix)           # loaded before tidyverse on purpose (masking), as in your original
+library(tidyverse)         # dplyr, tidyr, forcats, ggplot2, purrr
+library(broom)
+library(performance)       # icc()
+library(gt)
+library(scales)            # label_pvalue()
+library(lme4)
+library(logistf)           # Firth penalized logistic regression
+library(detectseparation)  # flags complete / quasi-complete separation
+library(rcompanion)        # cramerV()
+library(splines)
+
+weekday_levels <- c("Monday", "Tuesday", "Wednesday", "Thursday",
+                    "Friday", "Saturday", "Sunday")
+
+severity_hierarchy <- c(
+  "Dangerous, Threatening, or Illegal Conduct",
+  "Disruptive Personal Behavior",
+  "Damage to Library Materials and Property",
+  "Incident Impact Level - Staff Traumatic Stress",
+  "Other",
+  "Unattended Children",
+  "No Infractions Set",
+  "Medical 911"
+)
+
+# Login logging began at all 28 branches on mypc_start. It is used for RQ1 and the
+# login-axis plots. analysis_start controls the sample for everything else:
+#   as.Date("2023-01-01") = full period (primary)
+#   mypc_start            = restrict every model to the login window
+mypc_start     <- as.Date("2023-10-16")
+mypc_end       <- as.Date("2025-12-23")
+analysis_start <- as.Date("2023-01-01")
+
+# Cosmetic gt styling (only remaining helper)
+style_gt <- function(tbl) {
+  tbl %>%
+    opt_align_table_header("left") %>%
+    tab_options(column_labels.font.weight = "bold",
+                table.border.top.style = "solid",
+                table.border.bottom.style = "solid",
+                data_row.padding = px(4))
+}
+```
+
+## Read and clean
+
+```{r}
+PITS_raw    <- read_csv("processed_data/PITS_public_share.csv")
+MyPC_public <- read_csv("processed_data/MyPC_public_share.csv")
+
+n_rows_file    <- nrow(PITS_raw)
+n_ids_file     <- n_distinct(PITS_raw$`Incident ID`)
+n_missing_date <- PITS_raw %>% filter(is.na(Date2)) %>%
+  distinct(`Incident ID`) %>% nrow()
+```
+
+```{r}
+# The ONLY exclusion in this script: incidents with no date.
+PITS_clean <- PITS_raw %>%
+  filter(!is.na(Date2)) %>%
+  mutate(
+    parsed_categories = recode(
+      parsed_categories,
+      "Children in the Library" = "Unattended Children",
+      "Use and preservation of library materials and property" =
+        "Damage to Library Materials and Property"
+    ),
+    # unreadable strings and NAs go to "Other" (no incident is dropped)
+    parsed_categories = if_else(parsed_categories %in% severity_hierarchy,
+                                parsed_categories, "Other"),
+    susp_binary = replace_na(as.integer(susp_binary), 0L)
+  ) %>%
+  group_by(`Incident ID`) %>%
+  mutate(susp_binary = max(susp_binary)) %>%     # incident-level suspension flag
+  ungroup()
+
+# Guard flag at the incident level (any row for the incident says "Yes")
+guard_flag <- PITS_clean %>%
+  group_by(`Incident ID`) %>%
+  summarise(guard_called = as.integer(any(`Support:Called Guard?` %in% "Yes")),
+            .groups = "drop")
+```
+
+### One row per incident (most severe infraction wins). No collapsing.
+
+```{r}
+PITS_deduplicated <- PITS_clean %>%
+  mutate(infraction = factor(parsed_categories, levels = severity_hierarchy)) %>%
+  arrange(`Incident ID`, infraction) %>%
+  distinct(`Incident ID`, .keep_all = TRUE) %>%
+  left_join(guard_flag, by = "Incident ID") %>%
+  mutate(
+    PITS_weekday    = factor(weekdays(as.Date(Date2)), levels = weekday_levels),
+    month_name      = factor(format(as.Date(Date2), "%B"), levels = month.name),
+    hour_num        = as.numeric(substr(as.character(hour_label), 1, 2)),
+    Location_masked = factor(Location_masked)
+  )
+
+# Data flow: report every N so the manuscript's numbers are traceable
+tibble(
+  step = c("Rows in incident file",
+           "Distinct incident IDs in file",
+           "Incidents with missing date (removed)",
+           "Incidents analysed",
+           "  of which suspended"),
+  n = c(n_rows_file, n_ids_file, n_missing_date,
+        nrow(PITS_deduplicated), sum(PITS_deduplicated$susp_binary))
+)
+# Paper reports 2,995 incidents and 859 suspensions. Check the two last rows match.
+```
+
+```{r}
+# Modeling frame: complete cases on the model variables. Should drop 0 rows.
+mod_df <- PITS_deduplicated %>%
+  filter(as.Date(Date2) >= analysis_start, as.Date(Date2) <= mypc_end) %>%
+  drop_na(susp_binary, infraction, Location_masked, PITS_weekday,
+          hour_num, month_name) %>%
+  mutate(infraction = relevel(infraction, ref = "Disruptive Personal Behavior"))
+
+cat("Rows lost to date window or missing predictors:", nrow(PITS_deduplicated) - nrow(mod_df), "\n")
+```
+
+The reference category is Disruptive Personal Behavior (the largest category with a mid-range suspension rate), so every odds ratio compares against a common, well-populated group. The old reference group, Minor Infractions (4 suspensions), is what produced OR = 71 with a CI up to 231.
+
+## Descriptives
+
+### Suspension rate by infraction (one row per incident)
+
+```{r}
+infraction_tbl <- PITS_deduplicated %>%
+  group_by(infraction) %>%
+  summarise(incidents = n(), suspended = sum(susp_binary),
+            rate = suspended / incidents, .groups = "drop")
+infraction_tbl
+```
+
+### Any-mention table (an incident can appear in several categories)
+
+```{r}
+n_incidents_total <- n_distinct(PITS_clean$`Incident ID`)
+
+multi_label <- PITS_clean %>%
+  distinct(`Incident ID`, parsed_categories, .keep_all = TRUE) %>%
+  group_by(parsed_categories) %>%
+  summarise(occurrences = n(), suspended = sum(susp_binary), .groups = "drop") %>%
+  mutate(pct_of_all_occurrences = 100 * occurrences / sum(occurrences),
+         pct_of_incidents       = 100 * occurrences / n_incidents_total,  # e.g. DTI = 58.7%
+         pct_suspended          = 100 * suspended / occurrences) %>%
+  arrange(desc(occurrences))
+multi_label
+```
+
+`pct_of_incidents` is the figure to use for "X% of incidents included DTI conduct." The share of all occurrences is the 40.3%.
+
+### Year summary
+
+```{r}
+PITS_deduplicated %>%
+  mutate(year = year(as.Date(Date2))) %>%
+  group_by(year) %>%
+  summarise(incidents = n(), suspended = sum(susp_binary),
+            rate = suspended / incidents, .groups = "drop")
+```
+
+## RQ1: incidents relative to computer logins
+
+The denominator definition changes the answer a lot, so all three are shown. `distinct(new_login_id)` over the whole window, as in the current script, counts each login ID once ever, so that person's later visits do not count and the person is assigned to their first branch and day. If `new_login_id` is a person-level ID, that is different from "unique logins per day."
+
+```{r}
+inc_window <- PITS_deduplicated %>%
+  filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end)
+
+logins_window <- MyPC_public %>%
+  filter(booking_date >= mypc_start, booking_date <= mypc_end)
+
+denoms <- tibble(
+  definition = c("All login rows",
+                 "Unique person x branch x day",
+                 "Unique person, once in whole window (current script)"),
+  logins = c(nrow(logins_window),
+             nrow(distinct(logins_window, new_login_id, Location_masked, booking_date)),
+             n_distinct(logins_window$new_login_id))
+) %>%
+  mutate(incidents = nrow(inc_window),
+         per_1000  = incidents / logins * 1000)
+denoms
+```
+
+```{r}
+# By year, for the two de-duplicated definitions
+by_year_person_day <- logins_window %>%
+  distinct(new_login_id, Location_masked, booking_date) %>%
+  count(year = year(booking_date), name = "logins")
+
+by_year_first_use <- logins_window %>%
+  arrange(booking_date) %>%                       # earliest login, not file order
+  distinct(new_login_id, .keep_all = TRUE) %>%
+  count(year = year(booking_date), name = "logins")
+
+inc_by_year <- inc_window %>% count(year = year(as.Date(Date2)), name = "incidents")
+
+inc_by_year %>%
+  left_join(by_year_person_day, by = "year") %>% rename(logins_person_day = logins) %>%
+  left_join(by_year_first_use,  by = "year") %>% rename(logins_first_use  = logins) %>%
+  mutate(per_1000_person_day = incidents / logins_person_day * 1000,
+         per_1000_first_use  = incidents / logins_first_use  * 1000)
+```
+
+### Day of week, all seven days
+
+```{r}
+logins_by_dow <- logins_window %>%
+  distinct(new_login_id, Location_masked, booking_date) %>%
+  mutate(PITS_weekday = factor(weekdays(booking_date), levels = weekday_levels)) %>%
+  count(PITS_weekday, name = "logins")
+
+dow_tbl <- inc_window %>%
+  group_by(PITS_weekday) %>%
+  summarise(incidents = n(), suspended = sum(susp_binary),
+            susp_rate = mean(susp_binary), .groups = "drop") %>%
+  left_join(logins_by_dow, by = "PITS_weekday") %>%
+  mutate(incidents_per_1000 = incidents / logins * 1000)
+dow_tbl
+```
+
+```{r}
+ggplot(dow_tbl, aes(logins, susp_rate, label = PITS_weekday)) +
+  geom_smooth(method = "lm", se = TRUE, colour = "#E8805A", fill = "grey80") +
+  geom_point(aes(size = incidents), colour = "#2F5D8A") +
+  geom_text(vjust = -1.2, size = 3.2) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Suspension rate vs. computer logins by day of week (all 7 days)",
+       x = "Unique person x branch x day logins", y = "Suspension rate",
+       size = "Incidents") +
+  theme_minimal()
+```
+
+Seven points is too few to test a trend. If Sunday sits near zero logins, it will dominate the fitted line. Either describe the table instead of fitting a line, or say plainly that the fit rests on seven days.
+
+## Associations (single predictor)
+
+```{r}
+assoc_vars <- c(Infraction = "infraction", Branch = "Location_masked",
+                Weekday = "PITS_weekday", Hour = "hour_num", Month = "month_name")
+
+assoc_tbl <- imap_dfr(assoc_vars, function(v, nm) {
+  x <- mod_df[[v]]; if (v == "hour_num") x <- factor(x)
+  tab <- table(mod_df$susp_binary, x)
+  tst <- suppressWarnings(chisq.test(tab))
+  tibble(predictor = nm, df = unname(tst$parameter),
+         chi2 = unname(tst$statistic), p = tst$p.value,
+         cramers_v = rcompanion::cramerV(tab),
+         sparse_cells = mean(tst$expected < 5))
+})
+assoc_tbl
+```
+
+`sparse_cells` is the share of cells with expected counts under 5. Treat chi-square p-values as approximate when it is large, which it will be for branch and hour.
+
+## Separation check
+
+```{r}
+# Prints TRUE for coefficients that run to +/-Inf in an ordinary glm
+sep <- glm(susp_binary ~ infraction + Location_masked + PITS_weekday + month_name,
+           data = mod_df, family = binomial, method = detectseparation::detect_separation)
+sep
+```
+
+Any coefficient flagged `Inf` or `-Inf` belongs to a level where everyone or no one was suspended (Medical 911 and some tiny branches). Those coefficients are not estimable in ordinary `glm`, which is the reason for the Firth models below.
+
+## Models
+
+### Table 4 analogue: odds ratios by infraction (Firth, all 8 categories)
+
+```{r}
+firth_inf <- logistf(susp_binary ~ infraction, data = mod_df)   # profile penalized-likelihood CIs
+
+or_tbl <- tibble(
+  term  = names(firth_inf$coefficients),
+  OR    = exp(firth_inf$coefficients),
+  lo    = exp(firth_inf$ci.lower),
+  hi    = exp(firth_inf$ci.upper),
+  p     = firth_inf$prob
+) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(infraction = sub("^infraction", "", term)) %>%
+  left_join(infraction_tbl, by = "infraction") %>%
+  arrange(desc(OR))
+
+or_gt <- or_tbl %>%
+  select(infraction, incidents, suspended, rate, OR, lo, hi, p) %>%
+  gt() %>%
+  tab_header(title = "Odds of Suspension by Infraction Category",
+             subtitle = "Reference: Disruptive Personal Behavior; Firth penalized logistic regression") %>%
+  cols_label(infraction = "Infraction category", incidents = "Incidents",
+             suspended = "Suspended", rate = "Suspension rate", OR = "Odds ratio",
+             lo = "95% CI low", hi = "95% CI high", p = md("*p*")) %>%
+  fmt_percent(rate, decimals = 1) %>%
+  fmt_number(c(OR, lo, hi), decimals = 2) %>%
+  fmt(p, fns = scales::label_pvalue(accuracy = .001)) %>%
+  style_gt()
+or_gt
+```
+
+### Table 5 analogue: contribution of each predictor (ordinary glm, drop-one LRT)
+
+```{r}
+f_full <- susp_binary ~ infraction + Location_masked + PITS_weekday + hour_num + month_name
+
+m_full <- suppressWarnings(glm(f_full, data = mod_df, family = binomial))
+
+d1 <- suppressWarnings(drop1(m_full, test = "LRT")) %>%
+  as.data.frame() %>% rownames_to_column("term")
+aic_full <- d1$AIC[d1$term == "<none>"]
+
+lrt_tbl <- d1 %>%
+  filter(term != "<none>") %>%
+  transmute(
+    Predictor = recode(term, infraction = "Infraction category",
+                       Location_masked = "Branch location", hour_num = "Hour of day",
+                       month_name = "Month", PITS_weekday = "Day of week"),
+    df = Df, chi2 = LRT, p = `Pr(>Chi)`, dAIC = AIC - aic_full) %>%
+  arrange(p)
+
+lrt_gt <- lrt_tbl %>%
+  gt() %>%
+  tab_header(title = "Contribution of Each Predictor to Suspension") %>%
+  cols_label(chi2 = "\u03c7\u00b2", p = md("*p*"), dAIC = "\u0394AIC") %>%
+  fmt_number(chi2, decimals = 2) %>%
+  fmt_number(dAIC, decimals = 1, force_sign = TRUE) %>%
+  fmt(p, fns = scales::label_pvalue(accuracy = .001)) %>%
+  tab_style(cell_text(weight = "bold"), cells_body(rows = p < .05)) %>%
+  tab_source_note(sprintf(
+    "n = %s incidents, all days and hours. Likelihood-ratio tests from a logistic regression with all five predictors. \u0394AIC = AIC without the predictor minus AIC of the full model.",
+    format(nobs(m_full), big.mark = ","))) %>%
+  style_gt()
+lrt_gt
+```
+
+### Same test, Firth (robust to separation)
+
+```{r}
+# Penalized-likelihood drop-one test. If anova() errors, run names(anova(full, red)) to check element names.
+firth_terms <- c("infraction", "Location_masked", "PITS_weekday", "hour_num", "month_name")
+firth_full  <- logistf(reformulate(firth_terms, "susp_binary"), data = mod_df, pl = FALSE)
+
+firth_lrt <- map_dfr(firth_terms, function(t) {
+  red <- logistf(reformulate(setdiff(firth_terms, t), "susp_binary"),
+                 data = mod_df, pl = FALSE)
+  a <- anova(firth_full, red)
+  tibble(term = t, df = a$df, chi2 = a$chisq, p = a$pval)
+})
+firth_lrt
+```
+
+Compare `firth_lrt` with `lrt_tbl`. If infraction and branch are significant and day and month are not in both, the conclusions do not depend on the estimator.
+
+### Hour of day: linear vs. spline
+
+```{r}
+m_lin <- suppressWarnings(glm(f_full, data = mod_df, family = binomial))
+m_spl <- suppressWarnings(glm(update(f_full, . ~ . - hour_num + ns(hour_num, df = 4)),
+                              data = mod_df, family = binomial))
+
+anova(m_lin, m_spl, test = "Chisq")
+AIC(m_lin, m_spl)    # lower = better; the spline is better only if its AIC is LOWER
+BIC(m_lin, m_spl)
+
+hr <- summary(m_lin)$coefficients["hour_num", ]
+tibble(OR_per_hour = exp(hr["Estimate"]),
+       lo = exp(hr["Estimate"] - 1.96 * hr["Std. Error"]),
+       hi = exp(hr["Estimate"] + 1.96 * hr["Std. Error"]),
+       p  = hr["Pr(>|z|)"])
+```
+
+### Branch variance: random-intercept model and ICC
+
+The ICC only exists for a model with a random branch effect. Report it from here, not from the fixed-effects model.
+
+```{r}
+ctrl <- glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+
+# Unadjusted: how much suspension variance sits between branches?
+m_null_re <- glmer(susp_binary ~ 1 + (1 | Location_masked),
+                   data = mod_df, family = binomial, control = ctrl)
+performance::icc(m_null_re)
+
+# Adjusted for infraction type. May warn because of Medical 911; ignore if it converges.
+m_adj_re <- tryCatch(
+  glmer(susp_binary ~ infraction + PITS_weekday + hour_num + month_name +
+          (1 | Location_masked),
+        data = mod_df, family = binomial, control = ctrl),
+  error = function(e) { message("Adjusted mixed model failed: ", e$message); NULL })
+if (!is.null(m_adj_re)) performance::icc(m_adj_re)
+```
+
+## Suspension length (all suspended incidents, all 8 categories)
+
+```{r}
+susp_len <- mod_df %>% filter(susp_binary == 1, !is.na(Suspension_length))
+
+len_tbl <- susp_len %>%
+  group_by(infraction) %>%
+  summarise(n = n(), median = median(Suspension_length),
+            q1 = quantile(Suspension_length, .25), q3 = quantile(Suspension_length, .75),
+            mean = mean(Suspension_length), sd = sd(Suspension_length),
+            min = min(Suspension_length), max = max(Suspension_length),
+            .groups = "drop") %>%
+  arrange(desc(n))
+len_tbl
+
+kw <- kruskal.test(Suspension_length ~ infraction, data = susp_len)
+kw
+rstatix::kruskal_effsize(susp_len, Suspension_length ~ infraction)
+
+dunn_all <- susp_len %>%
+  dunn_test(Suspension_length ~ infraction, p.adjust.method = "bonferroni") %>%
+  mutate(small_group = pmin(n1, n2) < 10) %>%
+  arrange(p.adj)
+dunn_all
+```
+
+Categories with fewer than 10 suspensions (flagged `small_group`) cannot support pairwise inference. Report them descriptively and put the Dunn results for the large categories in the main text.
+
+## Security guard
+
+```{r}
+guard_tab <- table(guard_called = mod_df$guard_called, suspended = mod_df$susp_binary)
+guard_tab
+prop.table(guard_tab, 1)
+
+chisq.test(guard_tab)                 # this is the right test; McNemar is for paired data
+rcompanion::cramerV(guard_tab)
+
+# Unadjusted OR
+m_g0 <- glm(susp_binary ~ guard_called, data = mod_df, family = binomial)
+exp(cbind(OR = coef(m_g0), confint(m_g0)))["guard_called", ]
+
+# Adjusted OR (same covariates as the main model)
+m_g1 <- suppressWarnings(glm(update(f_full, . ~ . + guard_called),
+                             data = mod_df, family = binomial))
+g <- summary(m_g1)$coefficients["guard_called", ]
+c(OR = exp(g["Estimate"]),
+  lo = exp(g["Estimate"] - 1.96 * g["Std. Error"]),
+  hi = exp(g["Estimate"] + 1.96 * g["Std. Error"]))
+
+# Firth version
+m_g1_firth <- logistf(update(f_full, . ~ . + guard_called), data = mod_df, pl = FALSE)
+exp(coef(m_g1_firth)["guard_called"])
+```
+
+## Sensitivity checks (the earlier subsetting choices, now as checks)
+
+```{r}
+key_results <- function(data, inf_var = "infraction", label) {
+  data  <- droplevels(data)
+  terms <- c(inf_var, "Location_masked", "PITS_weekday", "hour_num", "month_name")
+  m  <- suppressWarnings(glm(reformulate(terms, "susp_binary"), data = data, family = binomial))
+  mg <- suppressWarnings(glm(reformulate(c(terms, "guard_called"), "susp_binary"),
+                             data = data, family = binomial))
+  d  <- suppressWarnings(drop1(m, test = "LRT"))
+  hr <- summary(m)$coefficients["hour_num", ]
+  gd <- summary(mg)$coefficients["guard_called", ]
+  tibble(spec = label, n = nobs(m),
+         infraction_df   = d[inf_var, "Df"],
+         infraction_chi2 = d[inf_var, "LRT"],
+         location_chi2   = d["Location_masked", "LRT"],
+         hour_OR   = unname(exp(hr["Estimate"])), hour_p  = unname(hr["Pr(>|z|)"]),
+         guard_OR  = unname(exp(gd["Estimate"])), guard_p = unname(gd["Pr(>|z|)"]))
+}
+
+minor_levels <- c("Incident Impact Level - Staff Traumatic Stress", "No Infractions Set",
+                  "Medical 911", "Other", "Unattended Children")
+
+bind_rows(
+  key_results(mod_df, "infraction", "Primary: all days, 8 categories"),
+  key_results(filter(mod_df, PITS_weekday != "Sunday"), "infraction",
+              "Excluding Sundays"),
+  key_results(filter(mod_df, as.Date(Date2) >= mypc_start), "infraction",
+              "Login window only (10-16-2023 onward)"),
+  key_results(mutate(mod_df, infraction4 = fct_collapse(infraction,
+                                                        "Minor Infractions" = minor_levels)),
+              "infraction4", "Collapsed to 4 categories")
+)
+```
+
+If the rows agree, one sentence in the Methods covers it: "Results were unchanged when Sundays were excluded, when the sample was restricted to the login window, or when minor infraction categories were combined."
