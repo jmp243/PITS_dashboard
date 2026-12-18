@@ -1641,6 +1641,109 @@ branch_resid
 branch_resid %>% arrange(desc(std_resid))   # which branches suspend more/less than expected?
 ```
 
+# figure 4
+```{r}
+
+resid_rank <- tibble(
+  Location_masked = rownames(loc_tab_noSun),
+  std_resid       = ct_noSun$stdres[, "1"],
+  chisq_contrib   = rowSums((loc_tab_noSun - ct_noSun$expected)^2 / ct_noSun$expected)
+) %>%
+  arrange(desc(chisq_contrib))
+
+location_combined <- PITS_deduplicated %>%
+  filter(as.Date(Date2) >= mypc_start, as.Date(Date2) <= mypc_end) %>% 
+  filter(!is.na(Location_masked)) %>%
+  mutate(Location_display = str_replace(Location_masked, "_", " ")) %>%
+  group_by(Location_masked, Location_display) %>%
+  summarise(
+    n_incidents     = n(),
+    n_suspensions   = sum(susp_binary == 1, na.rm = TRUE),
+    suspension_rate = n_suspensions / n_incidents,
+    .groups = "drop"
+  ) %>%
+  left_join(resid_rank, by = "Location_masked") %>%
+  left_join(mypc_location_window_noSun, by = "Location_masked")
+# 
+# plot_df <- location_combined %>%
+#   mutate(top10 = Location_masked %in% top_incident_branches)
+
+# Top 10 branches by number of incidents
+top_incident_branches <- location_combined %>%
+  slice_max(n_incidents, n = 10, with_ties = FALSE) %>%
+  pull(Location_masked)
+
+plot_df <- location_combined %>%
+  mutate(label_top10 = if_else(Location_masked %in% top_incident_branches,
+                               Location_display, "")) |> 
+  mutate(
+    top10 = n_incidents >= sort(n_incidents, decreasing = TRUE)[10],
+    incident_group = cut(n_incidents, breaks = c(0, 99, 299, Inf),
+                         labels = c("Under 100", "100-299", "300+"))
+  )
+
+scatter_plot2 <- ggplot(plot_df, aes(n_sessions, suspension_rate)) +
+  geom_smooth(method = "lm", colour = "coral", linewidth = 0.8) +
+  geom_point(aes(size = n_incidents, colour = incident_group), alpha = 0.9) +
+  # geom_text_repel(data = filter(plot_df2, top10), aes(label = Location_display),
+  #                 force_pull = 0.5,       # keeps labels reasonably close
+  #                 size = 3.5, nudge_y = -0.02, box.padding = 0.8,
+  #                 point.padding = 0.3, min.segment.length = Inf) +
+
+  geom_text_repel(
+  data = filter(plot_df, top10),
+  aes(label = Location_display),
+  size = 3.5,
+  box.padding = 0.8,      # more space around labels
+  point.padding = 0.6,    # more space around bubbles
+  force = 3,              # stronger repulsion
+  force_pull = 0.5,       # keeps labels reasonably close
+  max.overlaps = Inf,
+  # min.segment.length = 0, # allow connector lines
+  segment.color = "grey60",
+  segment.alpha = 0.7
+) +
+  scale_colour_manual(
+    name = "Incidents",
+    values = c("Under 100" = "grey70", "100-299" = "#8DB6D9", "300+" = "#1F4E79")
+  ) +
+  scale_size_area(max_size = 10, guide = "none") +
+  guides(colour = guide_legend(override.aes = list(size = c(3, 6, 9)))) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(title = "Suspension Rate vs. Computer Session Volume",
+       subtitle = "All branches from 10-16-2023 to 12-23-2025; 10 with the most incidents are labeled",
+       x = "Number of Computer Sessions", y = "Suspension Rate",
+       caption = "Incidents n = 2,232 and Computer Usage N = 362,767") +
+  theme_minimal() +
+  theme(plot.caption = element_text(hjust = 0),
+        plot.caption.position = "plot")
+scatter_plot2
+
+ggsave(file.path(visual_dir, "NoSUN_sessions_vs_suspension_plot2.png"),
+       scatter_plot2, width = 11, height = 6, dpi = 300, bg = "white")
+```
+
+```{r}
+# What the plot actually uses
+sum(location_combined$n_sessions, na.rm = TRUE)
+sum(plot_df$n_sessions[!is.na(plot_df$suspension_rate)], na.rm = TRUE)
+sum(location_combined$n_incidents)
+
+# Compare with the source table
+sum(mypc_location_window_noSun$n_sessions)
+nrow(mypc_location_window_noSun); nrow(location_combined)
+
+# Branches that fail to join, in either direction
+anti_join(location_combined, mypc_location_window_noSun, by = "Location_masked") |> 
+  select(Location_masked, n_incidents)
+anti_join(mypc_location_window_noSun, location_combined, by = "Location_masked") |> 
+  select(Location_masked, n_sessions)
+
+# Rows ggplot silently drops
+filter(location_combined, is.na(n_sessions) | is.na(suspension_rate))
+```
+
+
 # Table 6
 ```{r}
 suspension_summary_by_loc <- PITS_clean%>%
