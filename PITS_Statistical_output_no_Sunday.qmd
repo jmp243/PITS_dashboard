@@ -473,7 +473,7 @@ yearly_ratio_gt <- yearly_ratio %>%
   cols_align("right", columns = -year) %>%
   cols_width(year ~ px(120), everything() ~ px(160)) %>%
   tab_style(cell_text(weight = "bold"), cells_body(rows = year == "All years")) %>%
-  tab_source_note("n = 2,237 incidents. Note: 2023 covers only October 16 to December 31, and 2025 ends December 23, so yearly totals are not directly comparable. Rates are incidents divided by logins in the same period.") %>%
+  tab_source_note("Note: 2023 covers only October 16 to December 31, and 2025 ends December 23, so yearly totals are not directly comparable. Rates are incidents divided by logins in the same period.") %>%
   style_gt()
 
 yearly_ratio_gt
@@ -724,33 +724,158 @@ n_distinct(only_staff_stress$`Incident ID`)
 ```
 # Table 3
 ```{r}
+library(dplyr)
+library(lubridate)
+
+# 1.
+analysis_incidents <- PITS_clean %>%
+  group_by(`Incident ID`) %>%
+  summarise(
+    suspended     = as.integer(any(as.logical(susp_binary), na.rm = TRUE)),
+    incident_date = first(na.omit(as.Date(Date2))),
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(incident_date),
+         wday(incident_date, label = TRUE) != "Sun")
+
+nrow(analysis_incidents)           # expect 2986
+sum(analysis_incidents$suspended)  # expect 855
+# 2. One row per incident x category. Incidents with no usable category -> "Other"
+cats <- PITS_clean %>%
+  filter(!is.na(parsed_categories)) %>%
+  distinct(`Incident ID`, parsed_categories)
+
+no_cat <- analysis_incidents %>%
+  anti_join(cats, by = "Incident ID") %>%
+  transmute(`Incident ID`, parsed_categories = "Other")
+
+incident_cat_long <- bind_rows(cats, no_cat) %>%
+  semi_join(analysis_incidents, by = "Incident ID") %>%
+  left_join(analysis_incidents, by = "Incident ID")
+
+n_incidents   <- n_distinct(incident_cat_long$`Incident ID`)
+n_occurrences <- nrow(incident_cat_long)
+stopifnot(n_incidents == nrow(analysis_incidents))
+
+categories_table <- incident_cat_long %>%
+  group_by(parsed_categories) %>%
+  summarise(n_listing = n(), n_suspended = sum(suspended), .groups = "drop") %>%
+  mutate(pct_of_incidents   = 100 * n_listing / n_incidents,
+         pct_of_occurrences = 100 * n_listing / n_occurrences,
+         suspension_rate    = 100 * n_suspended / n_listing) %>%
+  arrange(desc(n_listing))
+
+categories_table
+n_incidents; n_occurrences   # expect 2986 and about 4330
+
+# categories_gt
+# categories_gt <- categories_table %>%
+#   dplyr::select(parsed_categories, unique_incidents,
+#                 pct_of_all_categories, suspension_rate) %>%
+#   arrange(desc(unique_incidents)) %>%
+#   gt() %>%
+#   tab_header(
+#     title    = "Infraction Categories and Suspension Rates",
+#     subtitle = "Public library incidents, 2023–2025"
+#   ) %>%
+#   cols_label(
+#     parsed_categories        = "Infraction category",
+#    unique_incidents = "Occurrences",
+#     pct_of_all_categories    = "% of All Occurrences",
+#     suspension_rate          = "% Suspended"
+#   ) %>%
+#   fmt_number(columns = unique_incidents, decimals = 0, use_seps = TRUE) %>%
+#   fmt_number(columns = c(pct_of_all_categories, suspension_rate), decimals = 1) %>%
+#   cols_align("left",  columns = parsed_categories) %>%
+#   cols_align("right", columns = -parsed_categories) %>%
+#   cols_width(parsed_categories ~ px(320), everything() ~ px(120)) %>%
+#   tab_source_note(
+#     "N = 2,995. Note: An incident report can have several categories, so occurrences will exceed the number of incidents. % suspended is the percentage of incidents listing that category that resulted in a suspension."
+#   ) %>%
+#   style_gt()
+# 
+# categories_gt
+
+```
+```{r}
+library(gt)
 categories_gt <- categories_table %>%
-  dplyr::select(parsed_categories, unique_incidents,
-                pct_of_all_categories, suspension_rate) %>%
-  arrange(desc(unique_incidents)) %>%
+  select(parsed_categories, n_listing, pct_of_incidents,
+         n_suspended, suspension_rate) %>%
   gt() %>%
   tab_header(
-    title    = "Infraction Categories and Suspension Rates",
-    subtitle = "Public library incidents, 2023–2025"
+    title = "Infraction Categories and Suspension Rates",
+    subtitle = "Public library incidents, 1-1-2023 to 12-23-2025 (excluding Sundays)"
   ) %>%
   cols_label(
-    parsed_categories        = "Infraction category",
-   unique_incidents = "Occurrences",
-    pct_of_all_categories    = "% of All Occurrences",
-    suspension_rate          = "% Suspended"
+    parsed_categories = "Infraction category",
+    n_listing = "Incidents listing category",
+    pct_of_incidents = "% of Incidents",
+    n_suspended = "Suspended",
+    suspension_rate = "% Suspended"
   ) %>%
-  fmt_number(columns = unique_incidents, decimals = 0, use_seps = TRUE) %>%
-  fmt_number(columns = c(pct_of_all_categories, suspension_rate), decimals = 1) %>%
-  cols_align("left",  columns = parsed_categories) %>%
+  fmt_number(
+    columns = c(n_listing, n_suspended),
+    decimals = 0,
+    use_seps = TRUE
+  ) %>%
+  fmt_number(
+    columns = c(pct_of_incidents, suspension_rate),
+    decimals = 1
+  ) %>%
+  cols_align("left", columns = parsed_categories) %>%
   cols_align("right", columns = -parsed_categories) %>%
-  cols_width(parsed_categories ~ px(320), everything() ~ px(120)) %>%
+  cols_width(
+    parsed_categories ~ px(300),
+    everything() ~ px(110)
+  ) %>%
   tab_source_note(
-    "N = 2,995. Note: An incident report can have several categories, so occurrences will exceed the number of incidents. % suspended is the percentage of incidents listing that category that resulted in a suspension."
+    "N = 2,986 incidents; An incident can list several categories, so % of incidents sums to more than 100%. % suspended is the share of incidents having listed that category that resulted in a suspension."
   ) %>%
   style_gt()
 
 categories_gt
 save_gt(categories_gt, "NoSUNDAY_categories_table")
+# categories_gt <- categories_table %>%
+#   select(-pct_of_occurrences) |> 
+#   select(parsed_categories, n_listing, pct_of_incidents,
+#           n_suspended, suspension_rate) %>%
+#   gt() %>%
+#   tab_header(
+#     title    = "Infraction Categories and Suspension Rates",
+#     subtitle = "Public library incidents, 1-1-2023 to 12-23-2025 (excluding Sundays)"
+#   ) %>%
+#   cols_label(
+#     parsed_categories  = "Infraction category",
+#     n_listing          = "Incidents listing category",
+#     pct_of_incidents   = "% of incidents",
+#     n_suspended        = "Suspended",
+#     suspension_rate    = "% suspended"
+#   ) %>%
+#   fmt_number(columns = c(n_listing, n_suspended), decimals = 0, use_seps = TRUE) %>%
+#   fmt_number(columns = c(pct_of_incidents, pct_of_occurrences, suspension_rate),
+#              decimals = 1) %>%
+#   cols_align("left",  columns = parsed_categories) %>%
+#   cols_align("right", columns = -parsed_categories) %>%
+#   cols_width(parsed_categories ~ px(300), everything() ~ px(110)) %>%
+#   tab_source_note(
+#     "N = 2,986 incidents; An incident can list several categories, so % of incidents sums to more than 100%. % suspended is the share of incidents listing that category that resulted in a suspension, regardless of other categories listed."
+#   ) %>%
+#   style_gt()
+# 
+# categories_gt
+# save_gt(categories_gt, "NoSUNDAY_categories_table")
+```
+
+```{r}
+top3 <- c("Dangerous, Threatening, or Illegal Conduct",
+          "Disruptive Personal Behavior",
+          "Damage to Library Materials and Property")
+
+incident_cat_long %>%
+  group_by(`Incident ID`) %>%
+  summarise(any_top3 = any(parsed_categories %in% top3), .groups = "drop") %>%
+  summarise(n = sum(any_top3), pct = 100 * mean(any_top3))
 ```
 
 
