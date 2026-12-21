@@ -5,8 +5,8 @@ editor: visual
 ---
 
 ## Design of this script
-December 18, 2026
-- **Sundays are dropped from the start**, in both PITS and MyPC, so every table and model uses Monday to Saturday only. The other rows removed are incidents with a missing date. The script counts both exclusions.
+
+December 18, 2026 - **Sundays are dropped from the start**, in both PITS and MyPC, so every table and model uses Monday to Saturday only. The other rows removed are incidents with a missing date. The script counts both exclusions.
 
 ## Setup
 
@@ -91,6 +91,13 @@ sep_check <- function(data, vars, y = "susp_binary") {
 }
 ```
 
+## on personal mac
+```{r}
+PITS_raw  <- read_csv("data/processed_data/PITS_public_share.csv")
+MyPC_raw  <- read_csv("data/processed_data/MyPC_public_share.csv")
+
+```
+
 ## Read and clean
 
 ```{r}
@@ -111,7 +118,6 @@ n_sunday_incidents <- PITS_raw %>%
   filter(!is.na(Date2), wday(as.Date(Date2), week_start = 1) == 7) %>%
   distinct(`Incident ID`) %>% nrow()
 ```
-
 
 ```{r}
 # Exclusions in this script: incidents with no date, and incidents on Sundays.
@@ -481,6 +487,179 @@ yearly_ratio_gt
 save_gt(yearly_ratio_gt, "Table2_noSUN_yearly_incident_ratio")
 ```
 
+
+```{r}
+# =============================================================================
+# RQ1: incidents relative to computer logins (branch x month offset model)
+# RQ2: case-mix-adjusted branch suspension comparison (funnel plot)
+#
+# EDIT THE CONFIG BLOCK, then run top to bottom.
+# Assumes these already exist in your session (from your earlier script):
+#   PITS_deduplicated  one row per incident; uses Date2, Location_masked,
+#                      susp_binary (0/1), infraction, `Incident ID`
+#   MyPC_raw           computer logins; uses booking_date, new_login_id,
+#                      Location_masked
+#   mypc_start, mypc_end, visual_dir
+# =============================================================================
+
+library(tidyverse)
+library(lubridate)
+library(glmmTMB)
+library(lme4)
+library(performance)
+library(broom.mixed)
+library(ggrepel)
+library(glue)
+
+# ---- CONFIG -----------------------------------------------------------------
+ref_infraction <- "Other Infractions"  # must match a value in PITS_deduplicated$infraction
+                                       # (check with: table(PITS_deduplicated$infraction))
+expected_inc_window  <- 2232
+expected_logins      <- 362767
+expected_inc_full    <- 2986
+# -----------------------------------------------------------------------------
+
+is_not_sunday <- function(d) wday(d) != 1   # lubridate default: Sunday = 1
+
+# =============================================================================
+# 1. BUILD THE BRANCH x MONTH PANEL
+# =============================================================================
+
+# booking_date is used as the login day. If it is not a Date/ISO string, or you
+# prefer the timestamp, swap in: as.Date(`Login Time`)
+logins_clean <- MyPC_raw |>
+  mutate(login_date = as.Date(booking_date)) |>
+  filter(login_date >= mypc_start, login_date <= mypc_end,
+         is_not_sunday(login_date), !is.na(Location_masked)) |>
+  distinct(new_login_id, Location_masked, login_date)   # login id x branch x day
+
+stopifnot(nrow(logins_clean) == expected_logins)
+
+login_bm <- logins_clean |>
+  mutate(month = floor_date(login_date, "month")) |>
+  count(Location_masked, month, name = "logins")
+
+inc_win <- PITS_deduplicated |>
+  mutate(d = as.Date(Date2)) |>
+  filter(d >= mypc_start, d <= mypc_end, is_not_sunday(d),
+         !is.na(Location_masked))
+
+stopifnot(nrow(inc_win) == expected_inc_window)
+
+inc_bm <- inc_win |>
+  mutate(month = floor_date(d, "month")) |>
+  count(Location_masked, month, name = "incidents")
+
+# Start from login branch-months (exposure > 0), add incident counts (0 if none)
+panel <- login_bm |>
+  left_join(inc_bm, by = c("Location_masked", "month")) |>
+  mutate(incidents = replace_na(incidents, 0L),
+         t = interval(min(month), month) %/% months(1),   # months since Oct 2023
+         t_c = as.numeric(scale(t)),
+         log_logins = log(logins),
+         Location_masked = factor(Location_masked))
+
+# Incidents that happened in a branch-month with NO logins would be silently lost
+lost <- anti_join(inc_bm, login_bm, by = c("Location_masked", "month"))
+if (nrow(lost) > 0) {
+  warning(glue("{sum(lost$n)} incidents fall in branch-months with zero logins; ",
+               "they are excluded from the offset model."))
+  print(lost)
+}
+cat("Panel rows:", nrow(panel), "| incidents:", sum(panel$incidents),
+    "| logins:", sum(panel$logins), "\n")
+
+
+```
+
+
+```{r}
+# =============================================================================
+# 2. RQ1 DESCRIPTIVES: INCIDENTS PER 1,000 LOGINS BY BRANCH (exact Poisson CIs)
+# =============================================================================
+
+rate_tbl <- panel |>
+  group_by(Location_masked) |>
+  summarise(incidents = sum(incidents), logins = sum(logins), .groups = "drop") |>
+  mutate(
+    rate_per_1000 = 1000 * incidents / logins,
+    ci = map2(incidents, logins, ~ 1000 * poisson.test(.x, .y)$conf.int),
+    ci_low  = map_dbl(ci, 1),
+    ci_high = map_dbl(ci, 2)
+  ) |>
+  select(-ci) |>
+  arrange(desc(rate_per_1000))
+
+print(rate_tbl, n = Inf)
+overall_rate <- 1000 * sum(rate_tbl$incidents) / sum(rate_tbl$logins)
+cat(glue("System-wide: {round(overall_rate, 2)} incidents per 1,000 logins\n"))
+
+```
+
+
+
+```{r}
+# =============================================================================
+# 3. RQ1 MODELS
+# =============================================================================
+
+# 3a. Overdispersion check with a plain Poisson offset model
+m_pois <- glm(incidents ~ Location_masked + t_c + offset(log_logins),
+              family = poisson, data = panel)
+disp <- sum(residuals(m_pois, "pearson")^2) / df.residual(m_pois)
+cat(glue("Poisson Pearson dispersion = {round(disp, 2)} (>1.5 suggests negative binomial)\n"))
+
+# 3b. PRIMARY: negative binomial, branch random intercept, logins as exposure
+#     Coefficients exponentiate to incident rate ratios (IRR) per login.
+m_nb <- glmmTMB(incidents ~ t_c + (1 | Location_masked) + offset(log_logins),
+                family = nbinom2, data = panel)
+summary(m_nb)
+tidy(m_nb, effects = "fixed", exponentiate = TRUE, conf.int = TRUE)
+
+# Compare with Poisson-RE to justify NB
+m_pois_re <- update(m_nb, family = poisson)
+AIC(m_pois_re, m_nb)
+
+# 3c. DIRECT TEST OF "do busier branches have more incidents?"
+#     Offset assumes incidents scale 1:1 with logins. Here log(logins) is a
+#     free covariate: slope = 1 -> proportional; > 1 -> disproportionately more
+#     incidents when busier. Within-branch variation is separated from between.
+panel <- panel |>
+  group_by(Location_masked) |>
+  mutate(log_logins_bar = mean(log_logins),
+         log_logins_dev = log_logins - log_logins_bar) |>
+  ungroup()
+
+m_free <- glmmTMB(incidents ~ log_logins_bar + log_logins_dev + t_c +
+                    (1 | Location_masked),
+                  family = nbinom2, data = panel)
+slopes <- tidy(m_free, effects = "fixed", conf.int = TRUE) |>
+  filter(term %in% c("log_logins_bar", "log_logins_dev")) |>
+  mutate(z_vs_1 = (estimate - 1) / std.error,
+         p_vs_1 = 2 * pnorm(-abs(z_vs_1)))
+print(slopes)  # compare estimates to 1, not 0
+
+# 3d. Branch-level adjusted rates (random-intercept predictions, per 1,000 logins)
+# re_rates <- ranef(m_nb)$cond$Location_masked |>
+#   tibble::rownames_to_column("Location_masked") |>
+#   rename(re = `(Intercept)`) |>
+#   mutate(rate_ratio_vs_avg = exp(re))
+# 
+# print(re_rates)
+# print(arrange(re_rates, desc(rate_ratio_vs_avg)), n = Inf)
+re_rates <- ranef(m_nb)$cond$Location_masked |>
+  tibble::rownames_to_column("Location_masked") |>
+  rename(re = `(Intercept)`) |>
+  mutate(
+    rate_ratio_vs_avg = exp(re),
+    adjusted_rate = 1000 * exp(fixef(m_nb)$cond["(Intercept)"] + re)
+  ) |>
+  dplyr::arrange(desc(adjusted_rate))
+
+print(tibble::as_tibble(re_rates), n = Inf)
+```
+
+
 ### Day of week, Monday to Saturday
 
 ```{r}
@@ -510,8 +689,7 @@ ggplot(dow_tbl, aes(logins, susp_rate, label = PITS_weekday)) +
   theme_minimal()
 ```
 
-Six points is too few to test a trend. Either describe the table instead of fitting a line, or say plainly that the fit rests on six days.
-## Figure 3. Day of the Week
+Six points is too few to test a trend. Either describe the table instead of fitting a line, or say plainly that the fit rests on six days. \## Figure 3. Day of the Week
 
 ```{r}
 library(ggplot2)
@@ -600,11 +778,11 @@ scatter_dow <- ggplot(
 
   labs(
     title = "Suspension Rate vs. Computer Login Volume by Day of the Week",
-    subtitle = "Bubble size represents number of incidents from 10-12-2023 to 12-23-2025, excluding Sundays.",
+    subtitle = "Bubble size represents number of incidents from 10-16-2023 to 12-23-2025, excluding Sundays.",
     x = "Unique Person × Branch × Day Logins",
     y = "Suspension Rate",
     caption = paste0(
-      "Incidents n = ", sum(dow_tbl$incidents),
+      "Incidents n = ", scales::comma(sum(dow_tbl$incidents)),
       " and Computer Usage n = ",
       scales::comma(sum(dow_tbl$logins))
     )
@@ -624,6 +802,7 @@ ggsave(file.path(visual_dir, "No_Sunday_sessions_vs_suspension_weekday_Scatter_d
 ```
 
 ### slope and intercept
+
 ```{r}
 dow_lm <- lm(susp_rate ~ logins, data = dow_tbl)
 
@@ -646,7 +825,6 @@ lm_results <- broom::glance(dow_lm)
 lm_results %>%
   select(r.squared, adj.r.squared, statistic, p.value)
 ```
-
 
 ## Associations (single predictor)
 
@@ -698,7 +876,6 @@ category_multiplicity <- incident_category_counts %>%
 print(category_multiplicity)
 ```
 
-
 ```{r}
 incident_category_counts %>%
   summarise(
@@ -710,8 +887,6 @@ incident_category_counts %>%
   )
 ```
 
-
-
 ```{r}
 target <- "Incident Impact Level - Staff Traumatic Stress"
 # target <- "Other"
@@ -722,7 +897,9 @@ only_staff_stress <- PITS_clean %>%
 
 n_distinct(only_staff_stress$`Incident ID`) 
 ```
+
 # Table 3
+
 ```{r}
 library(dplyr)
 library(lubridate)
@@ -797,6 +974,7 @@ n_incidents; n_occurrences   # expect 2986 and about 4330
 # categories_gt
 
 ```
+
 ```{r}
 library(gt)
 categories_gt <- categories_table %>%
@@ -878,10 +1056,10 @@ incident_cat_long %>%
   summarise(n = sum(any_top3), pct = 100 * mean(any_top3))
 ```
 
+### Sankey chart 
 
-### create a sankey
-using chatgpt on 12/15/2026
-# Figure 2
+using chatgpt on 12/15/2026 \# Figure 2
+
 ```{r}
 library(dplyr)
 library(ggplot2)
@@ -896,7 +1074,7 @@ category_mapping <- tibble(
     "Other",
     "Unattended Children"
   ),
-  consolidated = "Minor Infractions"
+  consolidated = "Other Infractions"
 )
 
 # Categories that remain unchanged
@@ -963,7 +1141,7 @@ ggplot(category_mapping) +
   # Original category labels
   geom_text(
     aes(
-      x = 0.95,
+      x = 0.85,
       y = as.numeric(original),
       label = original
     ),
@@ -974,7 +1152,7 @@ ggplot(category_mapping) +
   # Final category labels
   geom_text(
     aes(
-      x = 2.1,
+      x = 2.2,
       y = ifelse(
         consolidated == "Other Infractions",
         6,
@@ -1004,23 +1182,19 @@ ggplot(category_mapping) +
   theme_void() +
 
   theme(
-    plot.title = element_text(face = "bold", size = 14),
-    plot.subtitle = element_text(size = 10),
-    plot.caption = element_text(size = 9),
-    plot.margin = margin(20, 180, 20, 20)
-  )
+  plot.title = element_text(face = "bold", size = 14),
+  plot.subtitle = element_text(size = 10),
+  plot.caption = element_text(size = 9),
+  plot.margin = margin(20, 180, 20, 40)
+)
 ggsave("visual_output/sankey.png", width = 10, height = 5, dpi = 300)
 ```
-
-
 
 ```{r}
 only_staff_stress %>%
   distinct(`Incident ID`, .keep_all = TRUE) %>%
   summarise(n = n(), suspended = sum(susp_binary), rate = mean(susp_binary))
 ```
-
-
 
 ```{r}
 PITS_deduplicated <- PITS_deduplicated %>%
@@ -1043,7 +1217,7 @@ PITS_deduplicated %>%
   count(parsed_categories1, sort = TRUE)
 ```
 
-### Table 4 analogue: odds ratios by infraction 
+### Table 4 analogue: odds ratios by infraction
 
 ```{r}
 library(tidyverse)
@@ -1133,7 +1307,9 @@ combined_df <- PITS_deduplicated %>%
 ```
 
 ### AIC model
+
 spline model
+
 ```{r}
 library(splines)
 library(dplyr)
@@ -1211,8 +1387,7 @@ AIC(full_model_linear, full_model_spline)
 BIC(full_model_linear, full_model_spline)
 ```
 
-
-```{r}
+```{r, warning=FALSE}
 model_comparison <- data.frame(
   Model = c("Linear hour", "Spline hour"),
   AIC = c(
@@ -1232,7 +1407,7 @@ model_comparison <- data.frame(
 model_comparison
 ```
 
-```{r}
+```{r, warning=FALSE}
 library(broom)
 
 linear_results <- tidy(
@@ -1275,17 +1450,15 @@ full_model_linear <- glm(
 summary(full_model_linear)
 ```
 
-
+# Single Deletion
 ```{r}
 drop1(full_model_linear, test = "LRT")
 ```
-
 
 ```{r}
 drop1(full_model_spline, test = "LRT")
 
 ```
-
 
 ### full categories testing Table 5 analogue: contribution of each predictor (ordinary glm, drop-one LRT)
 
@@ -1322,8 +1495,8 @@ lrt_gt <- lrt_tbl %>%
 lrt_gt
 ```
 
-
 # Table 5
+
 ```{r}
 d1 <- drop1(full_model_linear, test = "LRT") %>%
   as.data.frame() %>%
@@ -1361,8 +1534,6 @@ lrt_gt2 <- lrt_tbl %>%
 lrt_gt2
 save_gt(lrt_gt2, "No_SUN_predictor_lrt_table")
 ```
-
-
 
 ```{r}
 library(dplyr)
@@ -1418,8 +1589,8 @@ mypc_location_window_noSun <- MyPC_public %>%
 
 ```
 
-
 # Figure 3 without sunday
+
 ```{r}
 location_combined_noSun <- PITS_deduplicated %>%
   # filter(PITS_weekday != "Sunday") %>%
@@ -1484,7 +1655,7 @@ scatter_plot2 <- ggplot(plot_df_noSun, aes(n_sessions, suspension_rate)) +
   labs(title = "Suspension Rate vs. Computer Session Volume (Sunday Excluded)",
        subtitle = "All branches from 10-16-2023 to 12-23-2025; 10 branches with the most incidents are labeled.",
        x = "Number of Computer Sessions", y = "Suspension Rate",
-       caption = "Incidents n = 2,986 and Computer Usage n = 362,767") +
+       caption = "Incidents n = 2,232 and Computer Usage n = 362,767") +
   theme_minimal() +
   theme(plot.caption = element_text(hjust = 0),
         plot.caption.position = "plot")
@@ -1519,7 +1690,6 @@ summary(mixed_model)
 icc(mixed_model)
 ```
 
-
 ```{r}
 # Sensitivity check 1: restrict to hours with adequate data (at least 50 incidents per hour)
 hours_adequate <- combined_df %>% count(hour_num) %>% filter(n >= 50) %>% pull(hour_num)
@@ -1542,7 +1712,6 @@ exp(confint(mixed_adequate, parm = "hour_num",
             method = "Wald"))
 ```
 
-
 ```{r}
 mixed_no17 <- update(mixed_model, data = combined_df %>% filter(hour_num != 17))
 summary(mixed_no17)$coefficients["hour_num", ]
@@ -1558,6 +1727,7 @@ exp(confint(mixed_inf, parm = "hour_num",
 ```
 
 retained hours 8 through 18
+
 ```{r}
 hours_adequate <- combined_df %>%
   count(hour_num) %>%
@@ -1642,6 +1812,7 @@ branch_resid %>% arrange(desc(std_resid))   # which branches suspend more/less t
 ```
 
 # figure 4
+
 ```{r}
 
 resid_rank <- tibble(
@@ -1742,9 +1913,12 @@ anti_join(mypc_location_window_noSun, location_combined, by = "Location_masked")
 # Rows ggplot silently drops
 filter(location_combined, is.na(n_sessions) | is.na(suspension_rate))
 ```
+create a caterpillar plot using glmer
+
 
 
 # Table 6
+
 ```{r}
 suspension_summary_by_loc <- PITS_clean%>%
   group_by(Location_masked) %>%
@@ -1757,7 +1931,6 @@ suspension_summary_by_loc <- PITS_clean%>%
   ) %>%
   arrange(desc(suspension_rate))
 ```
-
 
 ```{r}
 library(gt)
@@ -1800,7 +1973,9 @@ save_gt(suspension_by_loc_gt, "No_SUN_suspension_by_loc")
 ## 3.5 Suspension Duration
 
 ## Pre-compute suspension ratio data (suspensions per incident + avg length)
+
 PITS_clean already removed sundays
+
 ```{r}
 # One row per unique suspended incident — prevents duration double-counting
 PITS_susp_deduped <- PITS_clean %>%
@@ -1868,6 +2043,7 @@ print(kw_length)
 dunn_df <- dunn_bonferroni(susp_length_df$Suspension_length,
                            susp_length_df$parsed_categories1)
 print(dunn_df)
+
 dunn_df1 <- susp_length_df %>%
   dunn_test(Suspension_length ~ parsed_categories1, p.adjust.method = "holm") %>%
   transmute(group1, group2, z = -statistic, p, p_adj = p.adj) %>%
@@ -1899,6 +2075,7 @@ pair %>%
 ```
 
 # Table 7
+
 ```{r}
 suspensions_gt <- length_by_infraction %>%
   dplyr::select(parsed_categories1, n, median_days, mean_days,
@@ -1932,6 +2109,7 @@ save_gt(suspensions_gt, "NoSUN_suspensions_length_table")
 ```
 
 # Table 8
+
 ```{r}
 
 p_label <- function(p) {
@@ -1966,7 +2144,6 @@ dunn_gt
 
 save_gt(dunn_gt, "noSun_Dunn_posthoc_test")
 ```
-
 
 ## 3.6 Security Guard Involvement
 
@@ -2020,12 +2197,15 @@ print(mcnemar.test(mcnemar_table))
 ```{r}
 chisq.test(mcnemar_table)
 ```
+
 cramersV
+
 ```{r}
 library(rstatix)
 
 cramer_v(mcnemar_table)
 ```
+
 ```{r}
 OR_guard <- (358 * 1665) / (466 * 497)
 
@@ -2039,13 +2219,12 @@ CI_upper <- exp(log(OR_guard) + 1.96 * SE_guard)
 c(OR = OR_guard, CI_lower = CI_lower, CI_upper = CI_upper)
 ```
 
-
-
 ```{r}
 guard_unadj <- glm(susp_binary ~ guard_called, data = mcnemar_df, family = binomial)
 summary(guard_unadj)
 exp(cbind(OR = coef(guard_unadj), confint(guard_unadj)))["guard_called", ]
 ```
+
 adjusted OR
 
 ```{r}
@@ -2061,10 +2240,9 @@ exp(cbind(OR = coef(guard_model), confint(guard_model)))["guard_called", ]
 
 ```
 
-
 ```{r}
 
-mcnemar_police_df <- PITS_public %>%
+mcnemar_police_df <- PITS_clean %>%
   distinct(`Incident ID`, .keep_all = TRUE) %>%
   mutate(
     police_called = ifelse(`Support:Special Duty Officer assisted?` == "Yes", 1L, 0L),
