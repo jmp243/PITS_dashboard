@@ -898,6 +898,29 @@ only_staff_stress <- PITS_clean %>%
 n_distinct(only_staff_stress$`Incident ID`) 
 ```
 
+```{r}
+target <- "No Infractions Set"
+# target <- "Other"
+only_No <- PITS_clean %>%
+  group_by(`Incident ID`) %>%
+  filter(all(parsed_categories == target)) %>%
+  ungroup()
+
+n_distinct(only_No$`Incident ID`) 
+```
+
+
+```{r}
+target <- "Medical 911"
+# target <- "Other"
+only_911 <- PITS_clean %>%
+  group_by(`Incident ID`) %>%
+  filter(all(parsed_categories == target)) %>%
+  ungroup()
+
+n_distinct(only_911$`Incident ID`) 
+```
+
 # Table 3
 
 ```{r}
